@@ -144,20 +144,63 @@ func (c *Collector) restorePollProgress(ctx context.Context, nodes []storage.Nod
 type scheduledStore struct {
 	storage.Store
 	collector *Collector
+	job       *pollJob
+}
+
+// A transport may confirm a placeholder while a sibling is still dialing.
+// Serialize just the storage operations within this poll job. A write that
+// finishes first moves with the row in the merge transaction. A write
+// arriving later sees the committed confirmation before choosing its ID.
+// This also avoids a first-chunk TimescaleDB insert racing an identity
+// update that has already locked the referenced node. Dials stay parallel.
+func (s scheduledStore) UpsertConfirmedNode(ctx context.Context, address string, key []byte, source storage.DiscoverySource) (storage.Node, error) {
+	j := s.job
+	j.identityMu.Lock()
+	defer j.identityMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return storage.Node{}, err
+	}
+	n, err := s.Store.UpsertConfirmedNode(ctx, address, key, source)
+	if err == nil && j.node.PublicKey == nil && j.confirmed == uuid.Nil {
+		// Only the first confirmation can promote this placeholder. An
+		// address reused by a different key must not reassign that result.
+		j.confirmed = n.ID
+	}
+	return n, err
 }
 
 func (s scheduledStore) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInput) error {
+	j := s.job
+	j.identityMu.Lock()
+	defer j.identityMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	progressID := in.NodeID
+	if in.NodeID == j.node.ID && j.confirmed != uuid.Nil && j.confirmed != in.NodeID {
+		// A different key at the same address isn't proof of a merge.
+		// Only redirect a deleted row. The satellite accepts the old
+		// handle to preserve the dialed address and returns its canonical
+		// ID for scheduling. No extra read on ordinary polls.
+		current, err := s.Store.GetNode(ctx, in.NodeID)
+		switch {
+		case errors.Is(err, storage.ErrNotFound):
+			in.NodeID = j.confirmed
+			progressID = j.confirmed
+		case err != nil:
+			return fmt.Errorf("collector: resolve scheduled poll identity: %w", err)
+		default:
+			progressID = current.ID
+		}
 	}
 	if err := s.Store.RecordHealthCheck(ctx, in); err != nil {
 		return err
 	}
 	c := s.collector
 	c.mu.Lock()
-	p := c.progress[in.NodeID]
+	p := c.progress[progressID]
 	p.record(time.Now(), in.Reachable)
-	c.progress[in.NodeID] = p
+	c.progress[progressID] = p
 	c.mu.Unlock()
 	return nil
 }
@@ -305,6 +348,9 @@ type pollJob struct {
 	remaining int
 	claimed   bool
 	skipped   bool
+
+	identityMu sync.Mutex
+	confirmed  uuid.UUID
 }
 
 // Reserve at admission, not when building a queue that may take hours to
@@ -412,7 +458,6 @@ func (c *Collector) poll(ctx context.Context, filter storage.NodeFilter) (time.T
 
 func (c *Collector) pollQueue(ctx context.Context, target dialTarget, jobs []*pollJob, first bool) {
 	budget := c.budget(target)
-	store := scheduledStore{Store: c.Storage, collector: c}
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for i, job := range jobs {
@@ -436,6 +481,7 @@ func (c *Collector) pollQueue(ctx context.Context, target dialTarget, jobs []*po
 				return
 			}
 			n := *job.node
+			store := scheduledStore{Store: c.Storage, collector: c, job: job}
 			var err error
 			switch target.source {
 			case storage.ProbeSourceGRPC:
