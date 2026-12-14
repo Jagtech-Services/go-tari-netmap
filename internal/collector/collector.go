@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"strconv"
 	"sync"
 	"time"
 
@@ -1750,24 +1749,10 @@ func pollWalletHTTPOnce(ctx context.Context, client NodeClient, store storage.St
 	})
 }
 
-// walletHTTPTarget derives the "host:port" to probe a node's wallet-sync HTTP service at:
-// ALWAYS the same host as the node's own P2P address (node.Address), paired with its
-// configured WalletHTTPPort -- see storage.Node.WalletHTTPPort's doc comment ("pairs with
-// the node, never a different host" is a hard design requirement, not a simplification of
-// convenience -- it is what lets the /wallet-nodes dashboard page safely reuse the node's
-// own already-scrub-gated address for display). node.Address is expected to already be a
-// "host:port" pair (every address this codebase records is, see parsePeerAddress in
-// grpc_client.go); ok is false if it can't be split as one, or if node.WalletHTTPPort is
-// nil (defensive: every real caller already checks that first).
+// walletHTTPTarget keeps the exact approved host when a node has aliases.
+// Port-only rows from earlier deployments retain their primary host.
 func walletHTTPTarget(node storage.Node) (string, bool) {
-	if node.WalletHTTPPort == nil {
-		return "", false
-	}
-	host, _, err := net.SplitHostPort(node.Address)
-	if err != nil || host == "" {
-		return "", false
-	}
-	return net.JoinHostPort(host, strconv.Itoa(*node.WalletHTTPPort)), true
+	return node.WalletEndpoint()
 }
 
 // discoveryInterval returns the discovery-walk cooldown for n based on

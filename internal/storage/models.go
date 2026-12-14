@@ -56,7 +56,7 @@ type Node struct {
 	// (minotari_node's [base_node.http_wallet_query_service], see
 	// 0013_wallet_http_port.sql's migration comment and
 	// Netmap-Wallet-HTTP-Port-Design-2026-09-19.md for the full feature background)
-	// listens on, at the SAME host as Address -- never a different one.
+	// listens on, at an explicitly associated host of this node.
 	//
 	// HARD SAFETY RULE, non-negotiable: this field must NEVER be populated by inference
 	// from any other data source -- not a P2P handshake, not peer-gossiped info, not an
@@ -74,9 +74,8 @@ type Node struct {
 	//     by a SYNCHRONOUS sanity probe (walletHTTPClient.GetInfo against the submitted
 	//     host:wallet_http_port) that must succeed before admin approval is even permitted
 	//     to write this column (see internal/api/api.go's handleApproveWalletSubmission).
-	// Both paths funnel through Store.SetNodeWalletHTTPPort/SetNodeWalletHTTPPortByAddress
-	// -- no other Store method may ever set this column, and neither of those two methods
-	// may ever be called with a value derived any other way.
+	// FinalizeWalletRegistration and SetNodeWalletHTTPPortByAddress bind
+	// the port to that exact known host. A merge must preserve the pair.
 	//
 	// Additionally, this whole feature (both write paths' effective reachability, and
 	// every read of this column by the collector's poll loop) is gated mainnet-only by the
@@ -90,6 +89,9 @@ type Node struct {
 	// DiscoverySource already permits address exposure (registry_submitted or both) --
 	// there is deliberately no separate, ungated way to learn this value.
 	WalletHTTPPort *int `json:"wallet_http_port,omitempty"`
+	// WalletHTTPHost stays internal. The dashboard can only display it
+	// after matching it against this node's publicly visible addresses.
+	WalletHTTPHost *string `json:"-"`
 }
 
 // NodeAddress is one address a node has ever been seen at. A node can have

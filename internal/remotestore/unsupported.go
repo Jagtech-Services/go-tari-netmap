@@ -218,3 +218,11 @@ func (s *Store) RecordReportedEdge(ctx context.Context, event storage.ReportEven
 func (s *Store) PruneReportReceipts(ctx context.Context, before time.Time, batchSize int) (int64, error) {
 	return 0, errNotSupported
 }
+
+func (s *Store) FinalizeRegistration(ctx context.Context, expected storage.PendingSubmission) (storage.Node, storage.PendingSubmission, error) {
+	return storage.Node{}, storage.PendingSubmission{}, errNotSupported
+}
+
+func (s *Store) FinalizeWalletRegistration(ctx context.Context, expected storage.PendingWalletSubmission, probed storage.Node, outcome storage.WalletProbeOutcome) (storage.Node, storage.PendingWalletSubmission, error) {
+	return storage.Node{}, storage.PendingWalletSubmission{}, errNotSupported
+}

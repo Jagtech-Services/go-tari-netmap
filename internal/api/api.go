@@ -669,42 +669,12 @@ func handleApproveSubmission(store storage.Store, grpcClient, p2pClient, walletH
 			return
 		}
 
-		// Re-check opt-in status now, in case it changed since the
-		// submission was originally queued (e.g. another submission for
-		// the same address was approved in the meantime). If the
-		// address has since become publicly opted-in, this approval is
-		// rejected without mutating pending_submissions — it's left
-		// pending so a human makes an explicit decision (reject it with
-		// an accurate reason, since auto-rejecting on the reviewer's
-		// behalf would hide why) rather than this silently flipping to
-		// rejected on its own.
-		optedIn, err := store.IsAddressPubliclyOptedIn(r.Context(), submission.Address)
+		// Commit the reviewed submission and its public opt-in together.
+		node, submission, err := store.FinalizeRegistration(r.Context(), submission)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
+			writeReviewError(w, err)
 			return
 		}
-		if optedIn {
-			writeError(w, http.StatusConflict, errors.New("this address has since become publicly registered — reject this submission instead of approving it"))
-			return
-		}
-
-		tags := map[string]any{}
-		if submission.OwnerTag != nil && *submission.OwnerTag != "" {
-			tags["owner"] = *submission.OwnerTag
-		}
-
-		node, err := store.UpsertDiscoveredNode(r.Context(), submission.Address, storage.DiscoverySourceRegistry, tags, submission.Label)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-
-		if err := store.ApprovePendingSubmission(r.Context(), id, node.ID); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		submission.Status = storage.SubmissionStatusApproved
-		submission.PromotedNodeID = &node.ID
 
 		// Kick off an async health check, same pattern (and reasoning)
 		// as the old handleCreateNode used to, just deferred to
@@ -758,7 +728,7 @@ func handleRejectSubmission(store storage.Store) http.HandlerFunc {
 			reason = &req.Reason
 		}
 		if err := store.RejectPendingSubmission(r.Context(), id, reason); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
+			writeReviewError(w, err)
 			return
 		}
 		submission.Status = storage.SubmissionStatusRejected

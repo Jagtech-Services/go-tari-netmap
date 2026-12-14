@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -219,9 +218,8 @@ var errWalletSanityProbeFailed = errors.New("api: wallet-http sanity probe faile
 //     with a clear message. NOTHING is written to the submission or the node on this path:
 //     the row stays exactly 'pending', ready for the admin to retry later or reject it
 //     outright.
-//  3. ONLY on a successful probe: store.SetNodeWalletHTTPPort writes the port onto the
-//     node, and store.ApprovePendingWalletSubmission marks the submission approved AND
-//     records the "permissions matrix" outcome fields in the SAME call.
+//  3. After a successful probe, recheck the exact pending version and
+//     host association, then save the decision and endpoint atomically.
 func handleApproveWalletSubmission(store storage.Store, walletHTTPClient collector.NodeClient) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := uuid.Parse(r.PathValue("id"))
@@ -275,31 +273,15 @@ func handleApproveWalletSubmission(store storage.Store, walletHTTPClient collect
 			return
 		}
 
-		// Step 3: only now, after a successful probe, is anything written.
-		port := submission.WalletHTTPPort
-		if err := store.SetNodeWalletHTTPPort(r.Context(), node.ID, &port); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		node.WalletHTTPPort = &port
-
 		outcome := storage.WalletProbeOutcome{Height: info.Height}
 		if info.IsSynced != nil {
 			outcome.IsSynced = *info.IsSynced
 		}
-		if err := store.ApprovePendingWalletSubmission(r.Context(), id, node.ID, outcome); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
+		node, submission, err = store.FinalizeWalletRegistration(r.Context(), submission, node, outcome)
+		if err != nil {
+			writeReviewError(w, err)
 			return
 		}
-
-		submission.Status = storage.SubmissionStatusApproved
-		submission.PromotedNodeID = &node.ID
-		probeSucceeded := true
-		submission.ProbeSucceeded = &probeSucceeded
-		now := time.Now()
-		submission.ProbeCheckedAt = &now
-		submission.ProbeIsSynced = &outcome.IsSynced
-		submission.ProbeHeight = outcome.Height
 
 		writeJSON(w, http.StatusOK, approveWalletSubmissionResponse{Node: node, Submission: submission})
 	}
@@ -344,7 +326,7 @@ func handleRejectWalletSubmission(store storage.Store) http.HandlerFunc {
 			reason = &req.Reason
 		}
 		if err := store.RejectPendingWalletSubmission(r.Context(), id, reason); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
+			writeReviewError(w, err)
 			return
 		}
 		submission.Status = storage.SubmissionStatusRejected
