@@ -2,19 +2,10 @@
 
 Tari network peer-topology + node-health mapping tool for mining-pool operators picking peers.
 
-## Status
-
-Collector, storage, API, and web dashboard are implemented (see `AGENTS.md` for the pass that
-built them). `go-tari-grpc-lib` is not wired in as a real dependency yet — the collector's
-`NodeClient` interface stubs out the real gRPC calls behind a no-op placeholder client
-(`collector.NewStubClient`) until that dependency is available; swapping in a real
-implementation is a one-function change.
-
 ## Architecture
 
-- **Collector service** (`internal/collector`) — polls Tari nodes via a `NodeClient` interface
-  (a stand-in for `go-tari-grpc-lib`'s base-node client), discovering peers by walking the peer
-  graph starting from a set of seed nodes.
+- **Collector service** (`internal/collector`) discovers and probes peers over Tari P2P.
+  Operators can also map owned peers to their base node gRPC endpoints.
 - **Poll cadence / politeness** — discovered/generic nodes are polled at most once per hour, to
   avoid looking like abuse to the wider Tari network. Nodes explicitly tagged as pool-owned
   (`tags["pool_owned"] == true`) are polled every 5 minutes (see the constants in
@@ -41,21 +32,30 @@ implementation is a one-function change.
 
 ## Configuration
 
-- `NETMAP_DATABASE_URL` — Postgres DSN. Defaults to `postgres://localhost:5432/netmap` if unset.
-- `NETMAP_SEED_NODES` — comma-separated list of seed node addresses for peer-graph discovery.
-  Defaults to empty (no discovery until seeds are configured).
-- `NETMAP_NETWORK_BYTE` — decimal string of the raw Tari P2P wire network byte. Defaults to
-  MainNet (0) if unset/empty. Example: Esmeralda testnet = 38 (0x26 hex). This is what lets a
-  second deployed instance of this binary monitor Esmeralda testnet peers instead of Mainnet
-  peers.
-- `-network` (CLI flag, `cmd/netmap`) — **required**, no default: `mainnet` or `testnet`.
-  Disambiguates which of the two deployed instances of this binary (e.g. `netmap.service` vs
-  `netmap-testnet.service`) a given Prometheus metric series came from, since both get scraped
-  into a single shared backend. Every metric this binary exposes at `/metrics` is prefixed
-  `netmap_<network>_collector_...` / `netmap_<network>_api_...`. This is a separate axis from
-  `NETMAP_NETWORK_BYTE` above (which selects the actual Tari wire-protocol network the
-  collector's P2P client dials) — fails fast at startup if unset or not exactly `mainnet` or
-  `testnet`.
+Both binaries require `-network`. It selects the P2P network and the existing Prometheus
+metric prefix. The responder checks the first byte of incoming connections against
+the same network its active scanner uses for outgoing connections.
+
+| Flag | Tari network | P2P wire byte | Expected gRPC `GetVersion.network` | Wallet HTTP |
+| --- | --- | --- | --- | --- |
+| `-network mainnet` | MainNet | `0` (`0x00`) | `0` | Opt in |
+| `-network testnet` | Esmeralda | `202` (`0xca`) | `38` | Disabled |
+
+- Leave `NETMAP_NETWORK_BYTE` unset to derive it from `-network`. An explicit decimal
+  byte must agree with the flag. For compatibility, testnet also accepts the previously
+  documented value `38`, logs a warning and uses `202` on the wire. Use explicit `202`
+  on testnet when rolling back to a binary that defaults to mainnet.
+- `-wallet-http-enabled` is off by default. Only `cmd/netmap -network mainnet` accepts
+  it. Without this flag, configured `NETMAP_OWNED_WALLET_HTTP_ADDRESSES` are ignored.
+- `NETMAP_OWNED_GRPC_ADDRESSES` takes comma-separated `p2pAddress=grpcAddress` pairs,
+  e.g. `192.0.2.7:18189=192.0.2.7:18102`. When configured, both binaries skip
+  unmapped targets. An empty or unset value keeps the legacy fallback of trying
+  each P2P address directly as gRPC. Verify mapped endpoints belong to the selected
+  network before enabling them.
+- `NETMAP_DATABASE_URL` sets the central Postgres DSN. It defaults to
+  `postgres://localhost:5432/netmap`.
+- `NETMAP_SEED_NODES` takes a comma-separated list of seed addresses for peer discovery.
+  It defaults to an empty list.
 - `-metrics-addr` (CLI flag, `cmd/netmap`) — address to serve Prometheus `/metrics` +
   `/healthz` on. Empty (the default) disables it entirely. This is a SEPARATE listener from
   `-addr` (which is normally Caddy-proxied to serve the public dashboard) — must be bound

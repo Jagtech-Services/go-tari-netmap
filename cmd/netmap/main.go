@@ -40,6 +40,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-netmap/internal/api"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/collector"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/geoip"
+	"github.com/Jagtech-Services/go-tari-netmap/internal/networkprofile"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/storage"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/web"
 )
@@ -48,7 +49,7 @@ func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address (dashboard + JSON API) -- this is normally PROXIED (e.g. by Caddy) to serve the public dashboard; /metrics and /healthz are deliberately NOT served here, see -metrics-addr.")
 	network := flag.String("network", "", "REQUIRED, no default: which deployed instance of this binary this is -- \"mainnet\" or \"testnet\". "+
 		"Both networks' deployments of this exact same binary get scraped into one shared Prometheus backend, so every metric name this binary exposes at /metrics is prefixed netmap_<network>_collector_.../netmap_<network>_api_... "+
-		"Fails fast at startup if unset or not exactly one of these two values. This is distinct from NETMAP_NETWORK_BYTE below, which selects the actual Tari wire-protocol network the collector's P2P client dials -- see that flag's doc comment.")
+		"Also selects the Tari P2P network (mainnet or Esmeralda). NETMAP_NETWORK_BYTE is optional and must agree.")
 	metricsAddr := flag.String("metrics-addr", "", "address to serve Prometheus /metrics + /healthz on (default empty = disabled, opt-in). "+
 		"CRITICAL: bind to an INTERNAL-ONLY address, e.g. 192.168.40.x:PORT or 127.0.0.1:PORT -- NEVER the address Caddy proxies -addr from. "+
 		"This is a SEPARATE listener from -addr (which is proxied) -- if you set this at all, prefer a loopback-only address such as 127.0.0.1:9472; do NOT use a bare :PORT form (binds ALL interfaces).")
@@ -71,7 +72,11 @@ func main() {
 		"its underlying whole-population scan actually runs under repeated polling, at the cost of up to this much staleness. 0 disables caching entirely (every request recomputes).")
 	flag.Parse()
 
-	metrics, err := newNetmapMetrics(*network)
+	profile, err := networkprofile.Parse(*network, os.Getenv("NETMAP_NETWORK_BYTE"), *walletHTTPEnabled)
+	if err != nil {
+		log.Fatalf("netmap: %v", err)
+	}
+	metrics, err := newNetmapMetrics(profile.Name)
 	if err != nil {
 		log.Fatalf("netmap: %v", err)
 	}
@@ -108,11 +113,8 @@ func main() {
 	// finding and rationale. The only way this collector can ever know a node's real gRPC
 	// address is out-of-band, operator-supplied config -- i.e. gRPC probing is only
 	// meaningful for our own explicitly-configured/owned nodes, never for addresses
-	// learned by walking the peer graph. Empty/unset (the default) disables this scoping
-	// entirely: grpcClient dials whatever addr it's given, as-is, matching the
-	// pre-existing (buggy, for non-owned nodes) zero-config behavior -- see
-	// collector.NewGRPCClientWithAddressMap's doc comment for the nil-vs-populated-map
-	// distinction.
+	// learned by walking the peer graph. An empty setting preserves the
+	// documented fallback of probing each P2P address directly for gRPC.
 	ownedGRPCAddresses := parseOwnedGRPCAddresses(os.Getenv("NETMAP_OWNED_GRPC_ADDRESSES"))
 	grpcClient := collector.NewGRPCClientWithAddressMap(ownedGRPCAddresses)
 
@@ -144,21 +146,7 @@ func main() {
 	// pre-existing zero-config behavior.
 	socksProxyAddrs := parseSocksProxyAddrs(os.Getenv("NETMAP_SOCKS_PROXY_ADDRS"), os.Getenv("NETMAP_SOCKS_PROXY_ADDR"))
 
-	// NETMAP_NETWORK_BYTE is a decimal string representation of the raw
-	// Tari P2P wire network byte (e.g. "0" for MainNet, "38" for
-	// Esmeralda since p2p.NetworkByteEsmeralda = 0x26 = 38 decimal),
-	// letting a second deployed instance of this binary monitor a
-	// different Tari network's peers. Empty/unset (the default) selects
-	// MainNet (0x00), matching the pre-existing zero-config behavior.
-	var networkByte byte
-	if v := os.Getenv("NETMAP_NETWORK_BYTE"); v != "" {
-		n, err := strconv.ParseUint(v, 10, 8)
-		if err != nil {
-			log.Fatalf("invalid NETMAP_NETWORK_BYTE %q: %v", v, err)
-		}
-		networkByte = byte(n)
-	}
-	p2pClient := collector.NewP2PClientWithShardedProxies(socksProxyAddrs, networkByte)
+	p2pClient := collector.NewP2PClientWithShardedProxies(socksProxyAddrs, profile.P2PByte)
 
 	// Real HTTP-backed client: talks to a Tari base node's separate, optional wallet-sync
 	// HTTP service (minotari_node's [base_node.http_wallet_query_service]) -- see
@@ -178,7 +166,12 @@ func main() {
 	// POST /nodes submission, carried through at admin approval -- see
 	// internal/api/api.go's handleApproveSubmission). Empty/unset (the default) means no
 	// node ever gets its wallet_http_port set this way.
-	ownedWalletHTTPPorts := parseOwnedWalletHTTPAddresses(os.Getenv("NETMAP_OWNED_WALLET_HTTP_ADDRESSES"))
+	// The sync loop applies any supplied port map even with probing off.
+	// Only supply the map when wallet HTTP was explicitly enabled on mainnet.
+	var ownedWalletHTTPPorts map[string]int
+	if profile.WalletHTTPEnabled {
+		ownedWalletHTTPPorts = parseOwnedWalletHTTPAddresses(os.Getenv("NETMAP_OWNED_WALLET_HTTP_ADDRESSES"))
+	}
 
 	c := collector.New(collector.Config{
 		SeedNodes: parseSeedNodes(os.Getenv("NETMAP_SEED_NODES")),
@@ -197,7 +190,7 @@ func main() {
 	c.P2PClient = p2pClient
 	c.WalletHTTPClient = walletHTTPClient
 	c.OwnedWalletHTTPPorts = ownedWalletHTTPPorts
-	c.WalletHTTPEnabled = *walletHTTPEnabled
+	c.WalletHTTPEnabled = profile.WalletHTTPEnabled
 	// GeoIPClient enables the /map feature's spike (see BRIEF.md): the
 	// background loop that opportunistically resolves lat/lon for the
 	// owner-tagged+has_ipv4 node population into storage's geoip_cache
@@ -353,37 +346,9 @@ func parseSeedNodes(raw string) []string {
 	return seeds
 }
 
-// parseOwnedGRPCAddresses parses NETMAP_OWNED_GRPC_ADDRESSES's raw value: a comma-separated
-// list of "p2pAddress=grpcAddress" pairs (see grpcClient's construction above for the exact
-// shape/example and the "why" -- gRPC ports are never P2P-discoverable, see
-// docs/grpc-port-scope.md), mirroring parseSeedNodes' style -- trim whitespace, skip empty
-// entries. An empty/unset raw value returns a nil map, which is the deliberate "feature not
-// configured at all" sentinel collector.NewGRPCClientWithAddressMap distinguishes from a
-// populated-but-missing-entry map -- see that constructor's doc comment. Each entry is split on
-// the FIRST "=" via strings.Cut, since neither a P2P nor a gRPC "host:port" address can itself
-// contain "="; a malformed entry (no "=", or an empty p2pAddress/grpcAddress after trimming) is
-// logged and skipped rather than failing the whole binary at startup -- a typo in one pair
-// should not take down gRPC probing for every other correctly-configured owned node.
+// parseOwnedGRPCAddresses returns nil for direct dialing when unset.
 func parseOwnedGRPCAddresses(raw string) map[string]string {
-	if raw == "" {
-		return nil
-	}
-	out := make(map[string]string)
-	for _, pair := range strings.Split(raw, ",") {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-		p2pAddr, grpcAddr, ok := strings.Cut(pair, "=")
-		p2pAddr = strings.TrimSpace(p2pAddr)
-		grpcAddr = strings.TrimSpace(grpcAddr)
-		if !ok || p2pAddr == "" || grpcAddr == "" {
-			log.Printf("netmap: skipping malformed NETMAP_OWNED_GRPC_ADDRESSES entry %q (want \"p2pAddress=grpcAddress\")", pair)
-			continue
-		}
-		out[p2pAddr] = grpcAddr
-	}
-	return out
+	return networkprofile.OwnedGRPCAddresses(raw)
 }
 
 // parseOwnedWalletHTTPAddresses parses NETMAP_OWNED_WALLET_HTTP_ADDRESSES's raw value: a
