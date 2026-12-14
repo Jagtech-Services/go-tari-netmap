@@ -154,39 +154,6 @@ func (s *Store) UpsertGeoIPCache(ctx context.Context, entries []storage.GeoIPEnt
 	return nil
 }
 
-// GetNodeHistory is a trivial no-op, always returning an empty (never nil) history. This IS
-// reachable in principle -- internal/collector's pollInterval calls it for an unconfirmed
-// node past its checkpoint schedule -- but in practice never observes anything but an empty
-// result here anyway: this store's cache only ever contains CONFIRMED nodes (see this
-// package's doc comment), so ListNodes(Confirmed: false, ...) never returns anything for
-// pollInterval to call this against in the first place, for a cache-derived node. A purely
-// locally-tracked unconfirmed node (from this satellite's own peer walk) legitimately has no
-// history to report either, since this store keeps no such timeline -- an empty result is the
-// exact right answer, not a lie.
-func (s *Store) GetNodeHistory(ctx context.Context, nodeID uuid.UUID, limit int) ([]storage.HealthCheck, error) {
-	return []storage.HealthCheck{}, nil
-}
-
-// GetNodeHistoryForNodes is the batch form of GetNodeHistory, same trivial-empty reasoning.
-func (s *Store) GetNodeHistoryForNodes(ctx context.Context, nodeIDs []uuid.UUID, limit int) (map[uuid.UUID][]storage.HealthCheck, error) {
-	out := make(map[uuid.UUID][]storage.HealthCheck, len(nodeIDs))
-	for _, id := range nodeIDs {
-		out[id] = []storage.HealthCheck{}
-	}
-	return out, nil
-}
-
-// GetRecentSuccessfulHealthChecks is a trivial no-op, same reasoning as GetNodeHistory.
-func (s *Store) GetRecentSuccessfulHealthChecks(ctx context.Context, nodeID uuid.UUID, limit int) ([]storage.HealthCheck, error) {
-	return []storage.HealthCheck{}, nil
-}
-
-// GetLatestHealthCheck is a trivial no-op, same reasoning as GetNodeHistory -- this store
-// keeps no node_health timeline of its own.
-func (s *Store) GetLatestHealthCheck(ctx context.Context, nodeID uuid.UUID, probeSource storage.ProbeSource) (*storage.HealthCheck, error) {
-	return nil, nil
-}
-
 // SetNodeWalletHTTPPort is not supported: a satellite never has occasion to set this --
 // only the central API's own handleApproveSubmission does (see storage.Store's doc
 // comment on this method for the hard safety rule around who may ever call it).

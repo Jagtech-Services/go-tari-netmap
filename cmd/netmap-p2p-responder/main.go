@@ -93,6 +93,7 @@ import (
 	"github.com/flynn/noise"
 
 	"github.com/Jagtech-Services/go-tari-lib/v3/p2p"
+	pb "github.com/Jagtech-Services/go-tari-lib/v3/p2p/proto"
 
 	"github.com/Jagtech-Services/go-tari-netmap/internal/remotestore"
 )
@@ -179,36 +180,18 @@ func run() error {
 	// internal/remotestore, which talks to the central system's HTTP API -- this binary
 	// never opens a direct Postgres connection, and never calls store.Migrate (schema
 	// migrations are the central system's responsibility alone).
-	//
-	// onFlushResult (Fix 2, see this repo's readiness-review follow-up) wraps
-	// metrics.onReportFlushResult (the counter-only half) with a poll of the *remotestore.
-	// Store's own PendingRecordCount/LastSuccessfulFlushAt for the two gauges -- captured by
-	// reference (var store *remotestore.Store, assigned below) since remotestore.New (which
-	// needs this callback already built) necessarily runs BEFORE it returns the very Store
-	// this callback needs to poll; by the time this callback is actually invoked (from
-	// flushOnce, only after Run starts), store is always already assigned.
-	var store *remotestore.Store
-	onFlushResult := func(success bool) {
-		metrics.onReportFlushResult(success)
-		if store == nil {
-			return
-		}
-		metrics.reportPendingRecords.Set(float64(store.PendingRecordCount()))
-		if last := store.LastSuccessfulFlushAt(); !last.IsZero() {
-			metrics.reportLastSuccessTimestamp.Set(float64(last.Unix()))
-		}
-	}
-	store, err = remotestore.New(remotestore.Config{
+	store, err := remotestore.New(remotestore.Config{
 		BaseURL:       *centralAPIURL,
 		APIKey:        collectorAPIKey,
 		CollectorName: *collectorName,
 		SelfAddresses: selfAddresses,
-		OnFlushResult: onFlushResult,
+		OnFlushResult: metrics.onReportFlushResult,
 	})
 	if err != nil {
 		return fmt.Errorf("configuring remote store: %w", err)
 	}
 	defer store.Close()
+	metrics.registerDelivery(store)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -297,12 +280,17 @@ func run() error {
 	// migration, not an intentional feature removal -- flag it back if these metrics are
 	// relied on operationally.
 	cfg := p2p.ResponderConfig{
-		StaticKeypair:    staticKeypair,
-		OurFeatures:      p2p.FeaturesCommunicationNode,
-		OurAddresses:     ourAddresses,
-		PeerListProvider: responder.peerListProvider,
-		OnPeerIdentity:   responder.onPeerIdentity,
-		Logf:             log.Printf,
+		StaticKeypair: staticKeypair,
+		OurFeatures:   p2p.FeaturesCommunicationNode,
+		OurAddresses:  ourAddresses,
+		PeerListProvider: func() []*pb.PeerInfo {
+			// Read eligible keys and their exact addresses from one generation.
+			view := *responder
+			view.store = store.SeedSnapshot()
+			return view.peerListProvider()
+		},
+		OnPeerIdentity: responder.onPeerIdentity,
+		Logf:           log.Printf,
 	}
 
 	err = p2p.Serve(ctx, listener, cfg)

@@ -5,13 +5,10 @@
 //
 // # Reads
 //
-// ListNodes (and everything else that reads node state -- GetNode, ListNodeAddresses(ForNodes),
-// CountNodes) is served entirely from a local, in-memory cache, refreshed on a background
-// ticker (default 60s, see Config.CacheRefreshInterval) by polling the central GET
-// /nodes/seed_list route. This is a deliberate design choice, not a limitation worth working
-// around: with most clients connecting via Tor, satellite geographic locality doesn't matter
-// for the peer list this store serves, so every satellite draws from the exact same central
-// known-good population every other instance would, rather than a locally-observed subset.
+// The responder pins an immutable SeedSnapshot per request. Each successful
+// GET /nodes/seed_list atomically replaces the public keys and addresses,
+// including an empty list. A failed refresh preserves the previous snapshot
+// for at most Config.SeedMaxAge. These reads are independent of local probes.
 //
 // Nodes this satellite discovers or confirms ITSELF (via UpsertDiscoveredNode/
 // UpsertConfirmedNode -- e.g. its own peer-graph walk, or a direct probe/handshake) are ALSO
@@ -32,7 +29,9 @@
 // Config.FlushBatchSize records, whichever comes first. Each health check and
 // peer edge carries a distinct event ID and the time observed at the satellite.
 // Failed requests remain in memory for retry, including their original event
-// metadata. Unacknowledged records do not survive process exit.
+// metadata. The queue has count, encoded byte and age limits. Full queues
+// reject new writes before changing local state. Expiry and shutdown can
+// discard unacknowledged work. No queue or poll history survives a restart.
 //
 // # Node identity
 //
@@ -108,6 +107,10 @@ type Config struct {
 	// /nodes/seed_list. Defaults to DefaultCacheRefreshInterval when <= 0.
 	CacheRefreshInterval time.Duration
 
+	// SeedMaxAge limits how long a failed refresh can leave a previously
+	// successful seed list eligible. Defaults to five refresh intervals.
+	SeedMaxAge time.Duration
+
 	// FlushInterval is how often buffered writes are flushed to POST
 	// /internal/collectors/report, in addition to the size-triggered flush (see
 	// FlushBatchSize). Defaults to DefaultFlushInterval when <= 0.
@@ -118,6 +121,12 @@ type Config struct {
 	// DefaultFlushBatchSize when <= 0.
 	FlushBatchSize int
 
+	// The queue includes in-flight records. Zero selects the defaults of
+	// 50,000 records, 16 MiB of encoded records and three hours of retry.
+	MaxPendingRecords int
+	MaxPendingBytes   int
+	MaxPendingAge     time.Duration
+
 	// HTTPClient is the client used for every outbound request. Defaults to a client with a
 	// DefaultRequestTimeout timeout when nil.
 	HTTPClient *http.Client
@@ -126,11 +135,9 @@ type Config struct {
 	// etc.). Defaults to log.Printf when nil.
 	Logf func(format string, args ...any)
 
-	// ReportChannelUnhealthyThreshold bounds how long Ping is willing to tolerate the report
-	// channel (POST /internal/collectors/report) having failed before Ping itself starts
-	// failing -- see this repo's readiness-review follow-up, Fix 1, and Ping's own doc
-	// comment for the full rationale. Defaults to DefaultReportChannelUnhealthyThreshold
-	// when <= 0.
+	// ReportChannelUnhealthyThreshold bounds the age of an unacknowledged
+	// record or a missing heartbeat before Ping fails. Set it above the
+	// normal FlushInterval. Defaults to DefaultReportChannelUnhealthyThreshold.
 	ReportChannelUnhealthyThreshold time.Duration
 
 	// OnFlushResult, if non-nil, is called once per actual POST /internal/collectors/report
@@ -152,16 +159,14 @@ type Config struct {
 // centrally) is caught well within any reasonable alerting window.
 const DefaultReportChannelUnhealthyThreshold = 5 * DefaultFlushInterval
 
-// trackedNode is one node this Store knows about, either because it was learned via a GET
-// /nodes/seed_list refresh (cacheDerived == true, id is the real central-authoritative ID) or
-// because this satellite itself upserted it locally via UpsertDiscoveredNode/
-// UpsertConfirmedNode (cacheDerived == false, id is a deterministicNodeID synthetic value --
-// see this package's doc comment).
+// trackedNode holds scanner state. A locally observed node can also be
+// present in the independent, immutable seed snapshot.
 type trackedNode struct {
 	node            storage.Node
 	addresses       []storage.NodeAddress
 	hasHealthChecks bool
-	cacheDerived    bool
+	local           bool
+	history         []probeResult
 }
 
 // Store implements storage.Store against a central go-tari-netmap system's HTTP API. See this
@@ -173,19 +178,26 @@ type Store struct {
 	mu     sync.Mutex
 	closed bool
 
-	nodes       map[uuid.UUID]*trackedNode
-	idByAddress map[string]uuid.UUID
-	addressByID map[uuid.UUID]string
+	nodes         map[uuid.UUID]*trackedNode
+	idByAddress   map[string]uuid.UUID // local discoveries only
+	idByKey       map[string]uuid.UUID
+	addressByID   map[uuid.UUID]string
+	redirect      map[uuid.UUID]uuid.UUID // IDs already issued to running probes
+	seeds         seedSnapshot
+	probeSequence uint64 // order checks tied at PostgreSQL timestamp precision
 
 	// One flusher owns the queue prefixes at a time. Producers append under mu
 	// while a request is in flight, without waiting for network I/O.
-	flushMu           sync.Mutex
-	pendingConfirmed  []reportWireConfirmedNode
-	pendingDiscovered []reportWireDiscoveredNode
-	pendingHealth     []reportWireHealthCheck
-	pendingEdges      []reportWirePeerEdge
-	flushing          int         // still pending from this flush's initial snapshot
-	retry             batchCounts // exact prefix to retry before newer records
+	flushMu                      sync.Mutex
+	pendingConfirmed             []reportWireConfirmedNode
+	pendingDiscovered            []reportWireDiscoveredNode
+	pendingHealth                []reportWireHealthCheck
+	pendingEdges                 []reportWirePeerEdge
+	flushing                     int // still pending from this flush's initial snapshot
+	inFlight                     int // in the current HTTP request only
+	pendingBytes                 int
+	rejected, expired, abandoned uint64
+	retry                        batchCounts // exact prefix to retry before newer records
 
 	// flushTrigger is signaled (non-blocking, buffered 1) by maybeSignalFlushLocked once the
 	// combined pending-buffer size crosses FlushBatchSize, so Run's select loop flushes
@@ -193,6 +205,7 @@ type Store struct {
 	flushTrigger chan struct{}
 
 	// Before the first success, recurring failures must not renew the grace period.
+	startedAt         time.Time
 	firstFlushAttempt time.Time
 	lastFlushSuccess  time.Time
 	lastFlushErr      error
@@ -216,6 +229,21 @@ func New(cfg Config) (*Store, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
 	}
+	if cfg.MaxPendingRecords <= 0 {
+		cfg.MaxPendingRecords = DefaultMaxPendingRecords
+	}
+	if cfg.MaxPendingBytes <= 0 {
+		cfg.MaxPendingBytes = DefaultMaxPendingBytes
+	}
+	if cfg.MaxPendingAge <= 0 {
+		cfg.MaxPendingAge = DefaultMaxPendingAge
+	}
+	if cfg.SeedMaxAge <= 0 {
+		cfg.SeedMaxAge = 5 * DefaultCacheRefreshInterval
+		if cfg.CacheRefreshInterval > 0 {
+			cfg.SeedMaxAge = 5 * cfg.CacheRefreshInterval
+		}
+	}
 
 	// A caller mutating its configuration must not change the body on retry.
 	cfg.SelfAddresses = slices.Clone(cfg.SelfAddresses)
@@ -223,7 +251,9 @@ func New(cfg Config) (*Store, error) {
 		cfg:          cfg,
 		nodes:        make(map[uuid.UUID]*trackedNode),
 		idByAddress:  make(map[string]uuid.UUID),
+		idByKey:      make(map[string]uuid.UUID),
 		addressByID:  make(map[uuid.UUID]string),
+		redirect:     make(map[uuid.UUID]uuid.UUID),
 		flushTrigger: make(chan struct{}, 1),
 	}, nil
 }
@@ -282,13 +312,9 @@ func (s *Store) LastSuccessfulFlushAt() time.Time {
 // recordFlushResultLocked updates report-channel health under mu.
 // The callback runs separately after releasing mu so it can query the store.
 func (s *Store) recordFlushResultLocked(err error) {
-	now := time.Now()
-	if s.firstFlushAttempt.IsZero() {
-		s.firstFlushAttempt = now
-	}
 	s.lastFlushErr = err
 	if err == nil {
-		s.lastFlushSuccess = now
+		s.lastFlushSuccess = time.Now()
 	}
 }
 

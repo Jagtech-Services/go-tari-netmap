@@ -109,22 +109,6 @@ type responderMetrics struct {
 	// satellite's report channel previously had zero observability of its own.
 	reportFlushResult *prometheus.CounterVec
 
-	// reportPendingRecords is a gauge of internal/remotestore.Store.PendingRecordCount() --
-	// how many records are currently buffered locally, awaiting their next flush attempt.
-	// Updated after every flush attempt (see main.go's OnFlushResult wiring) -- a
-	// persistently large/growing value here, alongside reportFlushResult{result=failure}
-	// climbing, is exactly the "report channel is broken" signal Fix 1's /healthz check also
-	// surfaces, just as a numeric trend an operator can graph/alert on instead of a binary
-	// healthy/unhealthy.
-	reportPendingRecords prometheus.Gauge
-
-	// reportLastSuccessTimestamp is a gauge of internal/remotestore.Store.
-	// LastSuccessfulFlushAt(), as Unix seconds (0 if no flush has ever succeeded) --
-	// updated after every flush attempt, same convention as reportPendingRecords above.
-	// Lets an operator alert on "no successful flush in N minutes" directly, independent of
-	// this process' own /healthz check.
-	reportLastSuccessTimestamp prometheus.Gauge
-
 	// pollResult counts every individual probe attempt made by this process' own active-
 	// scanner Collector (via collector.Collector.OnPollResult, see
 	// internal/collector/collector.go's PollResultFunc), labeled by probe_source (grpc|p2p)
@@ -200,14 +184,6 @@ func newResponderMetrics(network string) (*responderMetrics, error) {
 		Name: prefix + "report_flush_result_total",
 		Help: "Total number of POST /internal/collectors/report attempts (one per sub-batch), labeled by result (success|failure) -- THIS is the metric that reflects whether locally-buffered data (see buffer_append_result_total) is actually reaching durable central storage.",
 	}, []string{"result"})
-	m.reportPendingRecords = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: prefix + "report_pending_records",
-		Help: "Current combined size of every pending-write buffer (confirmed nodes + discovered nodes + health checks + peer edges), awaiting the next flush attempt. Updated after every flush attempt, not live per-scrape.",
-	})
-	m.reportLastSuccessTimestamp = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: prefix + "report_last_successful_flush_timestamp_seconds",
-		Help: "Unix timestamp (seconds) of the most recent successful POST /internal/collectors/report attempt, or 0 if none has ever succeeded. Updated after every flush attempt, not live per-scrape.",
-	})
 	m.pollResult = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: prefix + "collector_poll_result_total",
 		Help: "Total number of individual probe attempts made by this process' own active-scanner Collector, labeled by probe_source (grpc|p2p) and result (success|failure). Mirrors cmd/netmap's netmap_<network>_collector_poll_result_total.",
@@ -222,8 +198,6 @@ func newResponderMetrics(network string) (*responderMetrics, error) {
 		m.substreamProtocolDeclined,
 		m.bufferAppendResult,
 		m.reportFlushResult,
-		m.reportPendingRecords,
-		m.reportLastSuccessTimestamp,
 		m.pollResult,
 		// Deliberately registered explicitly here (see this struct's doc comment) rather than
 		// relying on prometheus.DefaultRegisterer's own implicit package-init registration of
@@ -273,13 +247,8 @@ func (m *responderMetrics) onSubstreamProtocolDeclined(_ net.Addr, protocol []by
 	m.substreamProtocolDeclined.WithLabelValues(string(protocol)).Inc()
 }
 
-// onReportFlushResult is wired (indirectly, see main.go's onFlushResult closure) as
-// remotestore.Config.OnFlushResult -- called once per actual
-// POST /internal/collectors/report attempt (see internal/remotestore/flush.go's flushOnce).
-// See this repo's readiness-review follow-up, Fix 2. The pending-records/last-successful-
-// flush-timestamp gauges are updated by main.go's own wrapping closure, not here (see its
-// doc comment for why: they need to poll the *remotestore.Store this callback is wired
-// against, which isn't available to this metrics-only method).
+// onReportFlushResult counts each POST. The delivery gauges read the
+// current queue on every scrape, even while a request is stalled.
 func (m *responderMetrics) onReportFlushResult(success bool) {
 	m.reportFlushResult.WithLabelValues(resultLabel(success)).Inc()
 }
