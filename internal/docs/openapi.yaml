@@ -496,8 +496,8 @@ paths:
         (lat/lon/city/country — the same already-consented projection `GET
         /api/nodes/map` exposes); an `anonymous` entry with a resolvable IPv4 gets ONLY
         `geo_coarse` (city/country, never lat/lon) — a hard, deliberate privacy
-        boundary. The full response is cached in-process per unique
-        (owner, class, limit, offset) combination (default TTL 8s).
+        boundary. Pages are ordered by primary address and then node ID. The bounded
+        in-process cache keys each page by owner, class, limit and offset (default TTL 60s).
       parameters:
         - name: owner
           in: query
@@ -546,6 +546,17 @@ paths:
                 $ref: "#/components/schemas/ApiError"
         "500":
           description: Store failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Directory temporarily busy. Retry after the indicated delay.
+          headers:
+            Retry-After:
+              description: Delay in seconds.
+              schema:
+                type: integer
           content:
             application/json:
               schema:

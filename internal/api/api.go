@@ -191,7 +191,7 @@ func NewRouter(ctx context.Context, store storage.Store, grpcClient, p2pClient, 
 	// lat/lon, never a real address) populations. Same trust level and
 	// versioning rationale as GET /v1/stats above — public,
 	// unauthenticated, deliberately NOT under /admin.
-	mux.HandleFunc("GET /v1/directory", handleDirectory(store, directoryCacheTTL))
+	mux.HandleFunc("GET /v1/directory", handleDirectory(ctx, store, directoryCacheTTL))
 
 	// Seed-node suggestion + Tari config.toml peer_seeds generator. Same
 	// trust level as the other read routes above (GET /nodes, GET

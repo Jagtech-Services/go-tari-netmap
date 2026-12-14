@@ -28,6 +28,11 @@ func (s *Store) UpsertConfirmedNodeByPubKey(ctx context.Context, publicKey []byt
 	return storage.Node{}, errNotSupported
 }
 
+// ListDirectoryPage requires the central directory, which satellites do not replicate.
+func (s *Store) ListDirectoryPage(ctx context.Context, filter storage.DirectoryFilter) ([]storage.Node, int, error) {
+	return nil, 0, errNotSupported
+}
+
 // ListTopology is not supported: the full topology graph is a central-API-only concern.
 func (s *Store) ListTopology(ctx context.Context, filter storage.TopologyFilter) ([]storage.Node, []storage.PeerEdge, error) {
 	return nil, nil, errNotSupported

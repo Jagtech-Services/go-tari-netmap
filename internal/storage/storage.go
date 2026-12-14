@@ -138,6 +138,10 @@ type Store interface {
 	// need a count without fetching every matching row.
 	CountNodes(ctx context.Context, filter NodeFilter) (int, error)
 
+	// ListDirectoryPage counts and pages the same directory snapshot.
+	// Directory attribution depends on a string owner, independent of pool ownership.
+	ListDirectoryPage(ctx context.Context, filter DirectoryFilter) ([]Node, int, error)
+
 	// GetNode returns a single node by ID. Returns ErrNotFound if no such
 	// node exists.
 	GetNode(ctx context.Context, id uuid.UUID) (Node, error)
