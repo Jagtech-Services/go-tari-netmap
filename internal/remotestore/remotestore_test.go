@@ -39,7 +39,7 @@ func mustNewStore(t *testing.T, cfg Config) *Store {
 // TestFlushSplitsIntoMultipleBoundedBatches proves Fix 3: a flush whose combined pending
 // buffer exceeds Config.FlushBatchSize is split into multiple requests, each bounded at (at
 // most) FlushBatchSize combined records -- not sent as a single unbounded request, the
-// previous (fixed) behavior. See flushOnce/splitBatch's own doc comments.
+// previous (fixed) behavior. See flushOnce's own doc comments.
 func TestFlushSplitsIntoMultipleBoundedBatches(t *testing.T) {
 	srv, captured := newCapturingReportServer()
 	defer srv.Close()
@@ -130,7 +130,7 @@ func TestFlushMultiBatchFailurePreservesRemainderInOrder(t *testing.T) {
 	}
 
 	s.mu.Lock()
-	pending := append([]pendingConfirmedNode{}, s.pendingConfirmed...)
+	pending := append([]reportWireConfirmedNode{}, s.pendingConfirmed...)
 	s.mu.Unlock()
 	if len(pending) != total {
 		t.Fatalf("pendingConfirmed after failure = %d, want %d (every unsent item must be restored)", len(pending), total)
@@ -267,6 +267,7 @@ type capturingReportServer struct {
 func newCapturingReportServer() (*httptest.Server, *capturingReportServer) {
 	c := &capturingReportServer{}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/internal/collectors/report", func(w http.ResponseWriter, r *http.Request) {
 		var req reportWireRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -554,7 +555,7 @@ func TestPingFailsWhenReportChannelStaleEvenIfHealthzOK(t *testing.T) {
 	// Simulate a stale, never-successful report channel directly (rather than actually
 	// waiting out a real flush failure/threshold cycle).
 	s.mu.Lock()
-	s.lastFlushAttempt = time.Now().Add(-1 * time.Hour)
+	s.firstFlushAttempt = time.Now().Add(-1 * time.Hour)
 	s.lastFlushErr = errRemoteStore("simulated failure")
 	s.mu.Unlock()
 
@@ -581,7 +582,7 @@ func TestPingToleratesRecentReportFailureWithinGracePeriod(t *testing.T) {
 	ctx := context.Background()
 
 	s.mu.Lock()
-	s.lastFlushAttempt = time.Now()
+	s.firstFlushAttempt = time.Now().Add(-2 * time.Hour)
 	s.lastFlushSuccess = time.Now().Add(-time.Minute)
 	s.lastFlushErr = errRemoteStore("simulated transient failure")
 	s.mu.Unlock()
@@ -613,7 +614,7 @@ func TestPingUnaffectedByReportChannelBeforeFirstAttempt(t *testing.T) {
 }
 
 // TestFlushUpdatesHealthAndMetricsState proves flushOnce actually records
-// lastFlushAttempt/lastFlushSuccess/lastFlushErr and invokes Config.OnFlushResult (Fix 1/Fix
+// firstFlushAttempt/lastFlushSuccess/lastFlushErr and invokes Config.OnFlushResult (Fix 1/Fix
 // 2's underlying bookkeeping), and that PendingRecordCount/LastSuccessfulFlushAt reflect it.
 func TestFlushUpdatesHealthAndMetricsState(t *testing.T) {
 	srv, captured := newCapturingReportServer()

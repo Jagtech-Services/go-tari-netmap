@@ -2,6 +2,7 @@ package remotestore
 
 import (
 	"context"
+	"encoding/hex"
 	"time"
 
 	"github.com/google/uuid"
@@ -9,36 +10,24 @@ import (
 	"github.com/Jagtech-Services/go-tari-netmap/internal/storage"
 )
 
-// pendingConfirmedNode is one buffered UpsertConfirmedNode call, awaiting flush as a
-// confirmed_nodes entry in the next POST /internal/collectors/report (see
-// internal/api/collector_report.go's collectorReportConfirmedNode for the matching wire
-// shape).
-type pendingConfirmedNode struct {
-	Address         string
-	PublicKey       []byte
-	DiscoverySource storage.DiscoverySource
+// newObservation stamps a single measurement at enqueue, independent of its
+// eventual report boundaries. Go marshals this UTC time as RFC3339Nano. Keep
+// PostgreSQL's microsecond precision even before the first send.
+func newObservation() (observation, error) {
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return observation{}, errRemoteStore("generate observation ID: %w", err)
+	}
+	return observation{EventID: id, ObservedAt: time.Now().UTC().Truncate(time.Microsecond)}, nil
 }
 
-// pendingDiscoveredNode is one buffered UpsertDiscoveredNode call, awaiting flush as a
-// discovered_nodes entry.
-type pendingDiscoveredNode struct {
-	Address string
-}
-
-// pendingHealthCheck is one buffered RecordHealthCheck call, awaiting flush as a
-// health_checks entry. Address is resolved from in.NodeID at RecordHealthCheck time (via
-// s.addressByID), since the wire contract is address-keyed, not ID-keyed.
-type pendingHealthCheck struct {
-	Address string
-	Input   storage.HealthCheckInput
-}
-
-// pendingPeerEdge is one buffered RecordPeerEdgeObservation call, awaiting flush as a
-// peer_edges entry. Both addresses are resolved from the given node IDs at
-// RecordPeerEdgeObservation time, same reasoning as pendingHealthCheck.
-type pendingPeerEdge struct {
-	FromAddress string
-	ToAddress   string
+// Freeze optional scalar values so the caller can reuse its input after enqueue.
+func snapshotValue[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // maybeSignalFlushLocked non-blockingly signals s.flushTrigger once the combined
@@ -48,7 +37,8 @@ type pendingPeerEdge struct {
 // many upserts in a row -- each individually crossing the threshold check -- signals at most
 // once per outstanding flush, never blocks the caller, and never panics on a full channel.
 func (s *Store) maybeSignalFlushLocked() {
-	total := len(s.pendingConfirmed) + len(s.pendingDiscovered) + len(s.pendingHealth) + len(s.pendingEdges)
+	// Only arrivals since the active flush began need another trigger.
+	total := s.pendingCountsLocked().total() - s.flushing
 	if total < s.flushBatchSize() {
 		return
 	}
@@ -111,7 +101,7 @@ func (s *Store) UpsertDiscoveredNode(ctx context.Context, address string, discov
 	}
 	tn.node.LastSeen = now
 
-	s.pendingDiscovered = append(s.pendingDiscovered, pendingDiscoveredNode{Address: address})
+	s.pendingDiscovered = append(s.pendingDiscovered, reportWireDiscoveredNode{Address: address})
 	s.maybeSignalFlushLocked()
 
 	return tn.node, nil
@@ -153,10 +143,10 @@ func (s *Store) UpsertConfirmedNode(ctx context.Context, address string, publicK
 	}
 	tn.node.LastSeen = now
 
-	s.pendingConfirmed = append(s.pendingConfirmed, pendingConfirmedNode{
+	s.pendingConfirmed = append(s.pendingConfirmed, reportWireConfirmedNode{
 		Address:         address,
-		PublicKey:       append([]byte(nil), publicKey...),
-		DiscoverySource: discoverySource,
+		PublicKey:       hex.EncodeToString(publicKey),
+		DiscoverySource: string(discoverySource),
 	})
 	s.maybeSignalFlushLocked()
 
@@ -186,12 +176,29 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 		return errRemoteStore("record health check: unknown node id %s (never resolved by this store instance)", in.NodeID)
 	}
 
+	event, err := newObservation()
+	if err != nil {
+		return err
+	}
 	if tn, ok := s.nodes[in.NodeID]; ok {
 		tn.hasHealthChecks = true
-		tn.node.LastSeen = time.Now()
+		tn.node.LastSeen = event.ObservedAt
 	}
 
-	s.pendingHealth = append(s.pendingHealth, pendingHealthCheck{Address: address, Input: in})
+	s.pendingHealth = append(s.pendingHealth, reportWireHealthCheck{
+		observation:           event,
+		Address:               address,
+		Reachable:             in.Reachable,
+		ProbeSource:           string(in.ProbeSource),
+		Height:                snapshotValue(in.Height),
+		ChainTipHeight:        snapshotValue(in.ChainTipHeight),
+		Version:               snapshotValue(in.Version),
+		LatencyMS:             snapshotValue(in.LatencyMS),
+		RxtHashrate:           snapshotValue(in.RxtHashrate),
+		C29Hashrate:           snapshotValue(in.C29Hashrate),
+		Sha3xHashrate:         snapshotValue(in.Sha3xHashrate),
+		PeerIdentityUpdatedAt: snapshotValue(in.PeerIdentityUpdatedAt),
+	})
 	s.maybeSignalFlushLocked()
 	return nil
 }
@@ -200,13 +207,8 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 // to addresses (see RecordHealthCheck's doc comment for why an unresolvable ID is an error,
 // not a silent no-op) and buffering a peer_edges entry for the next flush.
 //
-// meta (see storage.Store's own doc comment on this parameter) is always ignored here: this
-// Store's own local RecordPeerEdgeObservation calls are exactly the raw discovery-walk
-// observations this satellite is buffering up TO report -- the central API is what stamps
-// reported_by_collector/report_batch_id, once, when it actually applies the flushed batch (see
-// internal/api/collector_report.go's applyCollectorReport), never this client-side buffering
-// step. Accepting (and ignoring) the variadic parameter here purely satisfies the
-// storage.Store interface.
+// The satellite generates its own event identity for each local observation.
+// Only the receiving API assigns collector attribution, so caller metadata is ignored.
 func (s *Store) RecordPeerEdgeObservation(ctx context.Context, fromNodeID, toNodeID uuid.UUID, meta ...storage.PeerEdgeReportMeta) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -223,7 +225,15 @@ func (s *Store) RecordPeerEdgeObservation(ctx context.Context, fromNodeID, toNod
 		return errRemoteStore("record peer edge: unknown to-node id %s (never resolved by this store instance)", toNodeID)
 	}
 
-	s.pendingEdges = append(s.pendingEdges, pendingPeerEdge{FromAddress: fromAddr, ToAddress: toAddr})
+	event, err := newObservation()
+	if err != nil {
+		return err
+	}
+	s.pendingEdges = append(s.pendingEdges, reportWirePeerEdge{
+		observation: event,
+		FromAddress: fromAddr,
+		ToAddress:   toAddr,
+	})
 	s.maybeSignalFlushLocked()
 	return nil
 }

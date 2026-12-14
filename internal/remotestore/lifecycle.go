@@ -69,7 +69,7 @@ func (s *Store) Run(ctx context.Context) error {
 // last SUCCESSFUL flush, Ping fails on that basis alone, without even needing to make the
 // GET /healthz call.
 //
-// A satellite that has never yet attempted a flush (lastFlushAttempt is the zero time.Time --
+// A satellite that has never yet attempted a flush (firstFlushAttempt is the zero time.Time --
 // e.g. immediately after startup, before the first FlushInterval tick) is NOT considered
 // unhealthy on this basis: there's nothing to judge yet, so this check is skipped entirely and
 // Ping falls through to the bare central-API reachability check below, exactly as before Fix
@@ -79,12 +79,12 @@ func (s *Store) Run(ctx context.Context) error {
 // immediately on a single blip.
 func (s *Store) Ping(ctx context.Context) error {
 	s.mu.Lock()
-	lastAttempt := s.lastFlushAttempt
+	firstAttempt := s.firstFlushAttempt
 	lastSuccess := s.lastFlushSuccess
 	lastErr := s.lastFlushErr
 	s.mu.Unlock()
 
-	if lastErr != nil && !lastAttempt.IsZero() {
+	if lastErr != nil && !firstAttempt.IsZero() {
 		staleSince := lastSuccess
 		neverSucceeded := staleSince.IsZero()
 		if neverSucceeded {
@@ -92,7 +92,7 @@ func (s *Store) Ping(ctx context.Context) error {
 			// so a satellite that has been failing to report since the moment it started
 			// doesn't get an indefinite pass just because lastFlushSuccess is still the
 			// zero value.
-			staleSince = lastAttempt
+			staleSince = firstAttempt
 		}
 		threshold := s.reportChannelUnhealthyThreshold()
 		if time.Since(staleSince) > threshold {
@@ -122,30 +122,14 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Close marks this Store closed (every subsequent write method returns errClosed) and makes
-// one best-effort attempt to flush any still-buffered data before returning -- see flushOnce's
-// doc comment for why a flush failure here still doesn't lose that data (it's simply left in
-// the buffer, which is then discarded along with the rest of this Store's in-memory state once
-// the process exits; there is no durable local queue). A flush failure here is logged, not
-// returned, since Close's own contract (mirroring storage.Store.Close's error return) is about
-// resource cleanup, not about the flush's outcome.
+// Close stops accepting writes and gives the in-memory queue one last
+// best-effort flush. Anything still unacknowledged is lost on process exit.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.flushOnce(ctx); err != nil {
+	if err := s.flush(ctx, true); err != nil {
 		s.logf("remotestore: final flush on Close failed, buffered data is lost: %v", err)
 	}
-
-	s.mu.Lock()
-	s.closed = true
-	s.mu.Unlock()
 	return nil
 }
 

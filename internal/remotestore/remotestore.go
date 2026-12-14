@@ -29,9 +29,10 @@
 // UpsertDiscoveredNode/UpsertConfirmedNode/RecordHealthCheck/RecordPeerEdgeObservation buffer
 // their input in memory and flush it to the central POST /internal/collectors/report route on
 // a timer (default 60s, see Config.FlushInterval) or once the buffer reaches
-// Config.FlushBatchSize records, whichever comes first. A flush failure (network blip, central
-// system down) never drops the buffered data -- see flushOnce's doc comment: the buffer is
-// restored and retried on the next trigger, not cleared, on any POST failure.
+// Config.FlushBatchSize records, whichever comes first. Each health check and
+// peer edge carries a distinct event ID and the time observed at the satellite.
+// Failed requests remain in memory for retry, including their original event
+// metadata. Unacknowledged records do not survive process exit.
 //
 // # Node identity
 //
@@ -47,13 +48,13 @@
 // any seed_list refresh), a synthetic, per-address-deterministic ID is generated instead (see
 // deterministicNodeID) purely so repeated local UpsertDiscoveredNode/UpsertConfirmedNode calls
 // for the same address are self-consistent within this process — it is NEVER sent over the
-// wire and never confused with a real central ID (every outbound report references addresses,
-// never uuid.UUIDs at all, see collector_report.go's wire contract).
+// wire. Outbound reports identify nodes by address. Event UUIDs identify observations only.
 package remotestore
 
 import (
 	"log"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -133,7 +134,7 @@ type Config struct {
 	ReportChannelUnhealthyThreshold time.Duration
 
 	// OnFlushResult, if non-nil, is called once per actual POST /internal/collectors/report
-	// HTTP attempt (i.e. once per sub-batch -- see flush.go's flushOnce/splitBatch), success
+	// HTTP attempt (i.e. once per sub-batch -- see flush.go's flushOnce), success
 	// or failure -- lets a caller (see cmd/netmap-p2p-responder/metrics.go) wire this
 	// store's report-flush outcomes into its own Prometheus metrics, mirroring
 	// collector.Collector.OnPollResult's existing callback convention elsewhere in this
@@ -176,27 +177,25 @@ type Store struct {
 	idByAddress map[string]uuid.UUID
 	addressByID map[uuid.UUID]string
 
-	pendingConfirmed  []pendingConfirmedNode
-	pendingDiscovered []pendingDiscoveredNode
-	pendingHealth     []pendingHealthCheck
-	pendingEdges      []pendingPeerEdge
+	// One flusher owns the queue prefixes at a time. Producers append under mu
+	// while a request is in flight, without waiting for network I/O.
+	flushMu           sync.Mutex
+	pendingConfirmed  []reportWireConfirmedNode
+	pendingDiscovered []reportWireDiscoveredNode
+	pendingHealth     []reportWireHealthCheck
+	pendingEdges      []reportWirePeerEdge
+	flushing          int         // still pending from this flush's initial snapshot
+	retry             batchCounts // exact prefix to retry before newer records
 
 	// flushTrigger is signaled (non-blocking, buffered 1) by maybeSignalFlushLocked once the
 	// combined pending-buffer size crosses FlushBatchSize, so Run's select loop flushes
 	// immediately rather than waiting for the next FlushInterval tick.
 	flushTrigger chan struct{}
 
-	// lastFlushAttempt/lastFlushSuccess/lastFlushErr track the report channel's own health
-	// (see this repo's readiness-review follow-up, Fix 1) -- updated by flushOnce after
-	// every actual POST /internal/collectors/report attempt (one update per sub-batch, see
-	// splitBatch), consulted by Ping to decide whether the report channel itself (as
-	// distinct from bare central-API reachability, which the existing GET /healthz proxy
-	// check below still covers) has been failing for too long. lastFlushAttempt/
-	// lastFlushSuccess are both the zero time.Time until the first attempt/success
-	// respectively.
-	lastFlushAttempt time.Time
-	lastFlushSuccess time.Time
-	lastFlushErr     error
+	// Before the first success, recurring failures must not renew the grace period.
+	firstFlushAttempt time.Time
+	lastFlushSuccess  time.Time
+	lastFlushErr      error
 }
 
 // New validates cfg and returns a new Store. It does not itself start any background
@@ -218,6 +217,8 @@ func New(cfg Config) (*Store, error) {
 		cfg.Logf = log.Printf
 	}
 
+	// A caller mutating its configuration must not change the body on retry.
+	cfg.SelfAddresses = slices.Clone(cfg.SelfAddresses)
 	return &Store{
 		cfg:          cfg,
 		nodes:        make(map[uuid.UUID]*trackedNode),
@@ -259,20 +260,17 @@ func (s *Store) logf(format string, args ...any) {
 	s.cfg.Logf(format, args...)
 }
 
-// PendingRecordCount returns the current combined size of every pending-write buffer
-// (confirmed nodes + discovered nodes + health checks + peer edges) -- the exact same "total"
-// maybeSignalFlushLocked (writes.go) compares against FlushBatchSize. Exposed for a caller's
-// own Prometheus pending-records gauge (see this repo's readiness-review follow-up, Fix 2 --
-// cmd/netmap-p2p-responder/metrics.go polls this after every flush attempt).
+// PendingRecordCount includes all unacknowledged records, including the
+// in-flight request and the rest of a partially flushed backlog.
 func (s *Store) PendingRecordCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.pendingConfirmed) + len(s.pendingDiscovered) + len(s.pendingHealth) + len(s.pendingEdges)
+	return s.pendingCountsLocked().total()
 }
 
 // LastSuccessfulFlushAt returns the time of this Store's most recent successful
 // POST /internal/collectors/report attempt (one specific sub-batch, not necessarily "every
-// buffer fully drained" -- see flushOnce/splitBatch), or the zero time.Time if none has ever
+// buffer fully drained" -- see flushOnce), or the zero time.Time if none has ever
 // succeeded. Exposed for a caller's own Prometheus last-successful-flush-timestamp gauge (Fix
 // 2) and consulted by Ping (Fix 1).
 func (s *Store) LastSuccessfulFlushAt() time.Time {
@@ -281,11 +279,13 @@ func (s *Store) LastSuccessfulFlushAt() time.Time {
 	return s.lastFlushSuccess
 }
 
-// onFlushResultLocked records a single flush attempt's outcome and invokes
-// Config.OnFlushResult, if configured. Callers must hold s.mu.
+// recordFlushResultLocked updates report-channel health under mu.
+// The callback runs separately after releasing mu so it can query the store.
 func (s *Store) recordFlushResultLocked(err error) {
 	now := time.Now()
-	s.lastFlushAttempt = now
+	if s.firstFlushAttempt.IsZero() {
+		s.firstFlushAttempt = now
+	}
 	s.lastFlushErr = err
 	if err == nil {
 		s.lastFlushSuccess = now

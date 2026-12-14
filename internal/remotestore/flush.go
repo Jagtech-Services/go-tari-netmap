@@ -3,12 +3,13 @@ package remotestore
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // The wire types below mirror internal/api/collector_report.go's collectorReportRequest/
@@ -36,7 +37,15 @@ type reportWireDiscoveredNode struct {
 	Address string `json:"address"`
 }
 
+// observation identifies a measurement independently of its payload, the node
+// it resolves to, and any batching or retries. Older servers ignore both fields.
+type observation struct {
+	EventID    uuid.UUID `json:"event_id"`
+	ObservedAt time.Time `json:"observed_at"`
+}
+
 type reportWireHealthCheck struct {
+	observation
 	Address               string     `json:"address"`
 	Reachable             bool       `json:"reachable"`
 	ProbeSource           string     `json:"probe_source"`
@@ -51,6 +60,7 @@ type reportWireHealthCheck struct {
 }
 
 type reportWirePeerEdge struct {
+	observation
 	FromAddress string `json:"from_address"`
 	ToAddress   string `json:"to_address"`
 }
@@ -63,166 +73,128 @@ type reportWireResponse struct {
 	SelfIdentityTagged     int `json:"self_identity_tagged"`
 }
 
-// flushOnce snapshots and clears every pending buffer, then sends it to the central API as one
-// or more bounded POST /internal/collectors/report requests, each containing AT MOST
-// Config.FlushBatchSize records combined across all four buffers (see splitBatch) -- see this
-// repo's readiness-review follow-up, Fix 3, for why: sending the entire backlog in one
-// unbounded request (the previous behavior) meant that after any central outage, the very
-// next flush could be enormous, risking a client-side timeout mid-request against a server
-// applying items one-or-more-SQL-round-trips-each; Config.SelfAddresses is sent as
-// self_identity on EVERY sub-batch request (even one with nothing else to report), regardless
-// of whether any buffer had anything in it -- self-identity tagging must not depend on this
-// collector having something else to report, and re-tagging on every request is a harmless,
-// idempotent no-op server-side.
-//
-// On failure, the CURRENTLY-remaining data (the sub-batch that just failed, PLUS every
-// not-yet-attempted item still queued behind it -- flushOnce advances past a sub-batch only
-// after it succeeds) is restored -- PREPENDED to whatever has accumulated in the buffers in
-// the meantime, so it's retried, in order, on the next flush trigger -- rather than being
-// dropped. This is the "a flush failure must never drop buffered data" guarantee this
-// package's doc comment promises. A batch that DOES fail partway through a multi-sub-batch
-// flush leaves every already-successfully-sent sub-batch applied centrally and only the
-// remainder queued for retry -- internal/api/collector_report.go's applyCollectorReport makes
-// that retry idempotent (Fix 3's other half): a byte-identical resend of the same sub-batch
-// (guaranteed here, since json.Marshal of a map-free struct is deterministic and the retried
-// slice's content is unchanged) is recognized and not re-applied a second time.
-//
-// A flush with nothing to report at all (every buffer empty AND no configured
-// SelfAddresses) is skipped entirely without any HTTP call.
+// batchCounts describes a prefix of each of the four queues. Remembering only
+// lengths avoids retaining a second copy of the backlog during an outage.
+type batchCounts struct {
+	confirmed, discovered, health, edges int
+}
+
+func (s *Store) pendingCountsLocked() batchCounts {
+	return batchCounts{len(s.pendingConfirmed), len(s.pendingDiscovered), len(s.pendingHealth), len(s.pendingEdges)}
+}
+
+func (b batchCounts) total() int {
+	return b.confirmed + b.discovered + b.health + b.edges
+}
+
+// Preserve the original processing order so node upserts precede measurements.
+func (b batchCounts) bounded(limit int) batchCounts {
+	take := func(n int) int {
+		n = min(n, limit)
+		limit -= n
+		return n
+	}
+	return batchCounts{take(b.confirmed), take(b.discovered), take(b.health), take(b.edges)}
+}
+
+// Preserve the prior JSON contract of [] for an empty record list.
+func batchPrefix[T any](items []T, count int) []T {
+	if count == 0 {
+		return []T{}
+	}
+	return items[:count:count]
+}
+
+func discardPrefix[T any](items []T, count int) []T {
+	if len(items) == count {
+		return nil
+	}
+	clear(items[:count])
+	return items[count:]
+}
+
+// flushOnce drains the records pending at entry in bounded requests. New
+// arrivals stay queued for the next trigger. Self-identity is included on
+// every request, even an otherwise empty periodic heartbeat.
 func (s *Store) flushOnce(ctx context.Context) error {
+	return s.flush(ctx, false)
+}
+
+func (s *Store) flush(ctx context.Context, closing bool) error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil
 	}
-	confirmed := s.pendingConfirmed
-	discovered := s.pendingDiscovered
-	health := s.pendingHealth
-	edges := s.pendingEdges
-	s.pendingConfirmed = nil
-	s.pendingDiscovered = nil
-	s.pendingHealth = nil
-	s.pendingEdges = nil
+	if closing {
+		s.closed = true
+	}
+	remaining := s.pendingCountsLocked()
+	s.flushing = remaining.total()
 	s.mu.Unlock()
 
-	if len(confirmed) == 0 && len(discovered) == 0 && len(health) == 0 && len(edges) == 0 && len(s.cfg.SelfAddresses) == 0 {
+	if remaining.total() == 0 && len(s.cfg.SelfAddresses) == 0 {
 		return nil
 	}
 
-	batchSize := s.flushBatchSize()
-	// first ensures at least one request is sent even when every buffer is already empty
-	// but Config.SelfAddresses is non-empty (a self-identity-only flush) -- every subsequent
-	// iteration's condition (any buffer still non-empty) is what actually drives a
-	// multi-sub-batch flush.
-	first := true
-	for first || len(confirmed) > 0 || len(discovered) > 0 || len(health) > 0 || len(edges) > 0 {
-		first = false
-
-		cN, dN, hN, eN := splitBatch(len(confirmed), len(discovered), len(health), len(edges), batchSize)
-		batchConfirmed := confirmed[:cN]
-		batchDiscovered := discovered[:dN]
-		batchHealth := health[:hN]
-		batchEdges := edges[:eN]
-
+	limit := s.flushBatchSize()
+	for {
+		s.mu.Lock()
+		batch := remaining.bounded(limit)
+		if s.retry.total() > 0 {
+			// Older central servers deduplicate by raw body. Reuse the exact
+			// failed prefix even when unrelated records have arrived since.
+			// If forced to split again, each observation retains its own ID.
+			batch = s.retry.bounded(limit)
+		}
 		req := reportWireRequest{
 			SelfIdentity:    s.cfg.SelfAddresses,
-			ConfirmedNodes:  make([]reportWireConfirmedNode, len(batchConfirmed)),
-			DiscoveredNodes: make([]reportWireDiscoveredNode, len(batchDiscovered)),
-			HealthChecks:    make([]reportWireHealthCheck, len(batchHealth)),
-			PeerEdges:       make([]reportWirePeerEdge, len(batchEdges)),
+			ConfirmedNodes:  batchPrefix(s.pendingConfirmed, batch.confirmed),
+			DiscoveredNodes: batchPrefix(s.pendingDiscovered, batch.discovered),
+			HealthChecks:    batchPrefix(s.pendingHealth, batch.health),
+			PeerEdges:       batchPrefix(s.pendingEdges, batch.edges),
 		}
-		for i, c := range batchConfirmed {
-			req.ConfirmedNodes[i] = reportWireConfirmedNode{
-				Address:         c.Address,
-				PublicKey:       hex.EncodeToString(c.PublicKey),
-				DiscoverySource: string(c.DiscoverySource),
-			}
-		}
-		for i, d := range batchDiscovered {
-			req.DiscoveredNodes[i] = reportWireDiscoveredNode{Address: d.Address}
-		}
-		for i, h := range batchHealth {
-			req.HealthChecks[i] = reportWireHealthCheck{
-				Address:               h.Address,
-				Reachable:             h.Input.Reachable,
-				ProbeSource:           string(h.Input.ProbeSource),
-				Height:                h.Input.Height,
-				ChainTipHeight:        h.Input.ChainTipHeight,
-				Version:               h.Input.Version,
-				LatencyMS:             h.Input.LatencyMS,
-				RxtHashrate:           h.Input.RxtHashrate,
-				C29Hashrate:           h.Input.C29Hashrate,
-				Sha3xHashrate:         h.Input.Sha3xHashrate,
-				PeerIdentityUpdatedAt: h.Input.PeerIdentityUpdatedAt,
-			}
-		}
-		for i, e := range batchEdges {
-			req.PeerEdges[i] = reportWirePeerEdge{FromAddress: e.FromAddress, ToAddress: e.ToAddress}
-		}
+		s.mu.Unlock()
 
+		// Only this flusher can remove queue entries. Producers can append
+		// concurrently without changing any value in the selected prefixes.
 		resp, err := s.postReport(ctx, req)
 
-		// Report-channel health/metrics bookkeeping (Fix 1/Fix 2) -- recorded for every
-		// actual HTTP attempt, success or failure, one update per sub-batch.
 		s.mu.Lock()
 		s.recordFlushResultLocked(err)
+		if err != nil {
+			s.retry = batch
+			s.flushing = 0
+		} else {
+			s.retry = batchCounts{}
+			s.pendingConfirmed = discardPrefix(s.pendingConfirmed, batch.confirmed)
+			s.pendingDiscovered = discardPrefix(s.pendingDiscovered, batch.discovered)
+			s.pendingHealth = discardPrefix(s.pendingHealth, batch.health)
+			s.pendingEdges = discardPrefix(s.pendingEdges, batch.edges)
+			remaining.confirmed -= batch.confirmed
+			remaining.discovered -= batch.discovered
+			remaining.health -= batch.health
+			remaining.edges -= batch.edges
+			s.flushing = remaining.total()
+		}
 		s.mu.Unlock()
+
 		if s.cfg.OnFlushResult != nil {
 			s.cfg.OnFlushResult(err == nil)
 		}
-
 		if err != nil {
-			// Restore everything not yet successfully sent: confirmed/discovered/health/
-			// edges at this point still hold the just-failed sub-batch PLUS every
-			// not-yet-attempted item behind it (we only reslice past a sub-batch after it
-			// succeeds, below) -- so restoring exactly these four slices, prepended to
-			// whatever has accumulated in the meantime, is correct without any further
-			// bookkeeping.
-			s.mu.Lock()
-			s.pendingConfirmed = append(append([]pendingConfirmedNode{}, confirmed...), s.pendingConfirmed...)
-			s.pendingDiscovered = append(append([]pendingDiscoveredNode{}, discovered...), s.pendingDiscovered...)
-			s.pendingHealth = append(append([]pendingHealthCheck{}, health...), s.pendingHealth...)
-			s.pendingEdges = append(append([]pendingPeerEdge{}, edges...), s.pendingEdges...)
-			s.mu.Unlock()
 			return err
 		}
 
 		s.logf("remotestore: flushed report batch (collector=%s): confirmed_nodes=%d discovered_nodes=%d health_checks=%d peer_edges=%d self_identity_tagged=%d",
 			s.cfg.CollectorName, resp.ConfirmedNodesApplied, resp.DiscoveredNodesApplied, resp.HealthChecksApplied, resp.PeerEdgesApplied, resp.SelfIdentityTagged)
-
-		confirmed = confirmed[cN:]
-		discovered = discovered[dN:]
-		health = health[hN:]
-		edges = edges[eN:]
-	}
-
-	return nil
-}
-
-// splitBatch computes how many items of each pending buffer to include in the next bounded
-// sub-batch request, capped at maxTotal combined across all four -- matching
-// maybeSignalFlushLocked's own "total = sum of all four buffers" accounting (writes.go). The
-// order (confirmed, then discovered, then health, then edges) is arbitrary but stable; each
-// returned count is always <= its corresponding input length, and the four returned counts
-// never sum to more than maxTotal (they may sum to less, if the combined backlog is smaller
-// than maxTotal -- the common case).
-func splitBatch(confirmedLen, discoveredLen, healthLen, edgesLen, maxTotal int) (c, d, h, e int) {
-	remaining := maxTotal
-	take := func(n int) int {
-		if n > remaining {
-			n = remaining
+		if remaining.total() == 0 {
+			return nil
 		}
-		if n < 0 {
-			n = 0
-		}
-		remaining -= n
-		return n
 	}
-	c = take(confirmedLen)
-	d = take(discoveredLen)
-	h = take(healthLen)
-	e = take(edgesLen)
-	return
 }
 
 // postReport issues the actual POST /internal/collectors/report HTTP call.
