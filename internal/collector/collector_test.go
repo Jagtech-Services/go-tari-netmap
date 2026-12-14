@@ -1497,7 +1497,7 @@ func TestPollGenericConfirmedOnlyTouchesConfirmedNodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed unconfirmed node: %v", err)
 	}
-	recordHistory(t, ctx, store, unconfirmedNode.ID, false)
+	recordDueFailure(t, ctx, unconfirmedNode.ID)
 
 	c := New(Config{})
 	c.Storage = store
@@ -1670,7 +1670,7 @@ func TestPollNeverContactedOnlyTouchesNeverContactedNodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed with-history node: %v", err)
 	}
-	recordHistory(t, ctx, store, withHistoryNode.ID, false)
+	recordDueFailure(t, ctx, withHistoryNode.ID)
 
 	neverContactedNode, err := store.UpsertDiscoveredNode(ctx, "never-contacted:1", storage.DiscoverySourceP2P, nil, nil)
 	if err != nil {
@@ -1834,7 +1834,7 @@ func TestPollGenericConfirmedNotStarvedBySlowUnconfirmedPoll(t *testing.T) {
 	// TestOwnedConfirmedPollNotStarvedBySlowGenericConfirmedPoll, and
 	// TestRunDoesNotStarvePollOnSlowDiscover cover the other loops'
 	// independence.
-	recordHistory(t, seedCtx, store, unconfirmedNode.ID, false)
+	recordDueFailure(t, seedCtx, unconfirmedNode.ID)
 
 	c := New(Config{})
 	c.Storage = store
@@ -2396,7 +2396,7 @@ func TestPollNeverContactedNotStarvedBySlowUnconfirmedPoll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed with-history node: %v", err)
 	}
-	recordHistory(t, seedCtx, store, withHistoryNode.ID, false)
+	recordDueFailure(t, seedCtx, withHistoryNode.ID)
 
 	neverContactedNode, err := store.UpsertDiscoveredNode(seedCtx, "never-contacted:1", storage.DiscoverySourceP2P, nil, nil)
 	if err != nil {
