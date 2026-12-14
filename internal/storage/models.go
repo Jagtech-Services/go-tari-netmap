@@ -371,26 +371,12 @@ type HealthCheckInput struct {
 	// see its doc comment above.
 	PeerIdentityUpdatedAt *time.Time
 
-	// ReportedByCollector, if non-nil/non-empty, records which trusted remote collector
-	// satellite (see internal/api/collector_auth.go's X-Collector-Key convention) reported
-	// this health check via POST /internal/collectors/report — see
-	// 0011_reported_by_collector.sql and internal/api/collector_report.go's
-	// applyCollectorReport, the only real caller that ever sets this. Every other caller
-	// (the local collector's own direct probes, cmd/netmap-p2p-responder's onPeerIdentity)
-	// leaves this nil, recorded as NULL — "reported by a remote collector satellite" is
-	// opt-in metadata, not a general-purpose attribution field. This is write-only: it is
-	// deliberately NOT surfaced on HealthCheck (the read-side type) at all, so it never
-	// leaks into a public API response (GET /nodes/{id}/history) — see this repo's
-	// readiness-review follow-up, Fix 4, for why "queryable directly against node_health
-	// for incident response" is sufficient without adding this to every public read path.
+	// Legacy attribution and one-health-row-per-node/batch key for direct
+	// callers. Local probes leave both nil. Collector reports carry their
+	// own event ID and attribution in ReportEvent. The attribution is
+	// intentionally absent from public HealthCheck responses.
 	ReportedByCollector *string
-
-	// ReportBatchID, if non-nil, is a deterministic idempotency key (see
-	// 0012_report_batch_idempotency.sql/internal/remotestore/flush.go's reportBatchID) that
-	// lets RecordHealthCheck recognize and skip a byte-identical retry of the same collector
-	// report batch, rather than inserting a duplicate row — see this repo's readiness-review
-	// follow-up, Fix 3. Nil for every caller except applyCollectorReport.
-	ReportBatchID *uuid.UUID
+	ReportBatchID       *uuid.UUID
 }
 
 // PeerEdgeReportMeta is RecordPeerEdgeObservation's optional per-call metadata parameter --

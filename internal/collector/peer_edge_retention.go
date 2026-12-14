@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	"github.com/Jagtech-Services/go-tari-netmap/internal/storage"
 )
 
 // PruneOldPeerEdgeObservations deletes peer_edge_observations rows older than
@@ -65,9 +67,17 @@ func (c *Collector) runPeerEdgeRetentionLoop(ctx context.Context, tick time.Dura
 		deleted, err := c.PruneOldPeerEdgeObservations(ctx)
 		if err != nil {
 			log.Printf("collector: peer edge retention pass error: %v", err)
-			return
+		} else {
+			log.Printf("collector: peer edge retention: pruned %d peer_edge_observations row(s)", deleted)
 		}
-		log.Printf("collector: peer edge retention: pruned %d peer_edge_observations row(s)", deleted)
+		if c.PeerEdgeRetentionEnabled && c.Storage != nil {
+			n, err := c.Storage.PruneReportReceipts(ctx, time.Now().Add(-storage.ReportReceiptRetention), peerEdgeRetentionBatchSize)
+			if err != nil {
+				log.Printf("collector: receipt retention pass error: %v", err)
+			} else if n != 0 {
+				log.Printf("collector: pruned %d collector event receipts", n)
+			}
+		}
 	}
 
 	runOnce()

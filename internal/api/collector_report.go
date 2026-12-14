@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,11 +23,9 @@ import (
 // direct Postgres connection) batches up everything it observed since its last flush --
 // confirmed nodes, placeholder-discovered nodes, health checks, and peer edges, all keyed by
 // address rather than an internal node UUID (a satellite has no central node IDs of its own)
-// -- and POSTs it here. The handler applies each item via the EXACT SAME storage.Store methods
-// the local collector/responder already use when talking to Postgres directly
-// (UpsertDiscoveredNode/UpsertConfirmedNode/RecordHealthCheck/RecordPeerEdgeObservation): this
-// is a new entrypoint into the same storage logic, not a parallel write path.
-//
+// -- and POSTs it here. Node resolution uses the same storage methods as
+// local collection. Reported measurements also claim a durable receipt.
+
 // This is a fundamentally different trust model from POST /nodes (see handleCreateNode): that
 // endpoint is reachable by untrusted public submitters and queues to pending_submissions for
 // human review. This endpoint is a small, operator-configured, single-operator (Alex) trusted
@@ -73,7 +72,43 @@ type collectorReportDiscoveredNode struct {
 	Address string `json:"address"`
 }
 
+// Both fields are optional as a pair for satellites deployed before receipt
+// support. A new sender creates them once when recording each observation.
+type collectorObservation struct {
+	EventID    *uuid.UUID `json:"event_id,omitempty"`
+	ObservedAt *time.Time `json:"observed_at,omitempty"`
+}
+
+func (o collectorObservation) validate() error {
+	if (o.EventID == nil) != (o.ObservedAt == nil) {
+		return fmt.Errorf("event_id and observed_at must be supplied together")
+	}
+	if o.EventID != nil && (*o.EventID == uuid.Nil || o.ObservedAt.IsZero()) {
+		return fmt.Errorf("event_id and observed_at must be nonzero")
+	}
+	return nil
+}
+
+func (o collectorObservation) event(collector string, batch uuid.UUID, index int, repeated bool) storage.ReportEvent {
+	// Old senders can only identify a retry by its exact body. Include
+	// the item's position so multiple transports and samples survive.
+	event := storage.ReportEvent{Collector: collector, BatchID: batch, ObservedAt: o.ObservedAt}
+	if o.EventID != nil {
+		event.ID = *o.EventID
+	} else {
+		event.ID = uuid.NewSHA1(batch, []byte(strconv.Itoa(index)))
+	}
+	// The pre-upgrade receiver wrote at most one row per node or edge
+	// per body. Keep that key on the first occurrence for lost acks
+	// across an upgrade and distinguish later rows on the legacy index.
+	if repeated {
+		event.BatchID = uuid.NewSHA1(batch, []byte("item/"+strconv.Itoa(index)))
+	}
+	return event
+}
+
 type collectorReportHealthCheck struct {
+	collectorObservation
 	Address               string     `json:"address"`
 	Reachable             bool       `json:"reachable"`
 	ProbeSource           string     `json:"probe_source"`
@@ -88,6 +123,7 @@ type collectorReportHealthCheck struct {
 }
 
 type collectorReportPeerEdge struct {
+	collectorObservation
 	FromAddress string `json:"from_address"`
 	ToAddress   string `json:"to_address"`
 }
@@ -100,6 +136,8 @@ type collectorReportResponse struct {
 	DiscoveredNodesApplied int `json:"discovered_nodes_applied"`
 	HealthChecksApplied    int `json:"health_checks_applied"`
 	PeerEdgesApplied       int `json:"peer_edges_applied"`
+	HealthChecksDuplicate  int `json:"health_checks_duplicate,omitempty"`
+	PeerEdgesDuplicate     int `json:"peer_edges_duplicate,omitempty"`
 	SelfIdentityTagged     int `json:"self_identity_tagged"`
 }
 
@@ -207,6 +245,9 @@ func validateCollectorReportRequest(req collectorReportRequest) error {
 	}
 
 	for i, h := range req.HealthChecks {
+		if err := h.validate(); err != nil {
+			return fmt.Errorf("health_checks[%d]: %w", i, err)
+		}
 		if h.Address == "" {
 			return fmt.Errorf("health_checks[%d]: address is required", i)
 		}
@@ -219,6 +260,9 @@ func validateCollectorReportRequest(req collectorReportRequest) error {
 	}
 
 	for i, e := range req.PeerEdges {
+		if err := e.validate(); err != nil {
+			return fmt.Errorf("peer_edges[%d]: %w", i, err)
+		}
 		if e.FromAddress == "" {
 			return fmt.Errorf("peer_edges[%d]: from_address is required", i)
 		}
@@ -243,23 +287,14 @@ func validateCollectorReportRequest(req collectorReportRequest) error {
 // carrying no other meaning and never intended to change.
 var reportBatchIDNamespace = uuid.MustParse("8f1a6b2e-2b8b-4b8e-9a4b-9a6e6b2e8f1a")
 
-// reportBatchIDFromBody derives a deterministic idempotency key (see this repo's
-// readiness-review follow-up, Fix 3) from a collector report's raw, undecoded JSON request
-// body: a version-5 UUID over the exact bytes received. A byte-identical retry of the same
-// buffered items (see internal/remotestore/flush.go's flushOnce, which marshals the exact
-// same Go struct -- no map fields, so json.Marshal's field order is fixed -- for every retry
-// of the same still-buffered slice) always produces byte-identical JSON, and therefore the
-// exact same batch ID; genuinely different content (a different set of buffered items)
-// produces a different one. This requires no wire-protocol change at all -- the server
-// computes this from bytes it already received, entirely on its own.
+// Preserve the exact legacy digest. Old reports have no other identity.
+// New reports use event_id across reordered or split batches.
 func reportBatchIDFromBody(body []byte) uuid.UUID {
 	return uuid.NewSHA1(reportBatchIDNamespace, body)
 }
 
 // handleCollectorReport applies a trusted remote collector satellite's batched observations
-// via the same storage.Store methods the local collector/responder already use -- see this
-// file's doc comment for the full contract and NewRouter's doc comment for how this route is
-// authenticated/mounted.
+// after wrapCollectorAuth authenticates the request.
 //
 // Validation happens in two phases: validateCollectorReportRequest checks every item for
 // well-formedness up front, so a malformed payload 400s without partially applying anything;
@@ -274,12 +309,16 @@ func reportBatchIDFromBody(body []byte) uuid.UUID {
 // exactly the bytes received, before JSON-decoding them.
 func handleCollectorReport(store storage.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxCollectorReportBodyBytes))
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxCollectorReportBodyBytes+1))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("read request body: %w", err))
 			return
 		}
 
+		if len(rawBody) > maxCollectorReportBodyBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("collector report exceeds %d bytes", maxCollectorReportBodyBytes))
+			return
+		}
 		var req collectorReportRequest
 		if err := json.Unmarshal(rawBody, &req); err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
@@ -287,7 +326,11 @@ func handleCollectorReport(store storage.Store) http.HandlerFunc {
 		}
 
 		if err := validateCollectorReportRequest(req); err != nil {
-			writeError(w, http.StatusBadRequest, err)
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":                  err.Error(),
+				"health_checks_rejected": len(req.HealthChecks),
+				"peer_edges_rejected":    len(req.PeerEdges),
+			})
 			return
 		}
 
@@ -373,18 +416,9 @@ func (rr *reportNodeResolver) remember(address string, n storage.Node) {
 //     not erroring the whole batch: self_identity tagging is a nice-to-have on top of an
 //     otherwise-valid report, not something a config mismatch should fail the entire report
 //     over.
-//  4. HealthChecks (RecordHealthCheck), resolving address -> node ID via the resolver (which
-//     upserts a placeholder if the address wasn't already resolved by 1-3). Every recorded
-//     row is stamped with collector.Name via HealthCheckInput.ReportedByCollector (Fix 4)
-//     and batchID via HealthCheckInput.ReportBatchID (Fix 3 idempotency).
-//  5. PeerEdges (RecordPeerEdgeObservation), same resolution as 4, same collector.Name/
-//     batchID attribution via storage.PeerEdgeReportMeta.
-//
-// batchID is a deterministic idempotency key derived from this exact request's raw body
-// bytes (see reportBatchIDFromBody) -- a byte-identical retry of this same batch (e.g. after
-// a client-side timeout on a request the server actually finished applying) carries the same
-// batchID, letting RecordHealthCheck/RecordPeerEdgeObservation recognize and skip rows they
-// already applied instead of duplicating them (Fix 3).
+//  4. Health checks and edges resolve their addresses and atomically claim
+//     a receipt per authenticated collector, observation kind and event.
+//     A retry after partial success only inserts the missing measurements.
 func applyCollectorReport(ctx context.Context, store storage.Store, req collectorReportRequest, collector collectorContext, batchID uuid.UUID) (collectorReportResponse, error) {
 	var resp collectorReportResponse
 	resolver := newReportNodeResolver(ctx, store)
@@ -437,30 +471,15 @@ func applyCollectorReport(ctx context.Context, store storage.Store, req collecto
 		resp.SelfIdentityTagged++
 	}
 
-	// reportedByPtr/peerEdgeMeta carry collector.Name/batchID in the two shapes
-	// HealthCheckInput/storage.PeerEdgeReportMeta respectively need -- computed once here,
-	// not per-iteration, since both are fixed for the whole call (Fix 4 attribution, Fix 3
-	// idempotency). reportedByPtr is left nil when collector.Name is empty (should not
-	// happen in practice -- handleCollectorReport only ever calls this with a value
-	// populated by a successful wrapCollectorAuth match -- but guarded anyway rather than
-	// ever writing an empty-string attribution). batchID itself is always set (the caller
-	// always derives one from the request body), so peerEdgeMeta.ReportBatchID is always
-	// non-nil.
-	var reportedByPtr *string
-	if collector.Name != "" {
-		reportedByPtr = &collector.Name
-	}
-	peerEdgeMeta := storage.PeerEdgeReportMeta{ReportBatchID: &batchID}
-	if collector.Name != "" {
-		peerEdgeMeta.ReportedByCollector = collector.Name
-	}
-
-	for _, hc := range req.HealthChecks {
+	seenNodes := make(map[uuid.UUID]bool)
+	for i, hc := range req.HealthChecks {
 		n, err := resolver.resolve(hc.Address)
 		if err != nil {
 			return collectorReportResponse{}, fmt.Errorf("health_checks: %w", err)
 		}
-		if err := store.RecordHealthCheck(ctx, storage.HealthCheckInput{
+		event := hc.event(collector.Name, batchID, i, seenNodes[n.ID])
+		seenNodes[n.ID] = true
+		inserted, err := store.RecordReportedHealth(ctx, event, storage.HealthCheckInput{
 			NodeID:                n.ID,
 			Reachable:             hc.Reachable,
 			ProbeSource:           storage.ProbeSource(hc.ProbeSource),
@@ -472,15 +491,19 @@ func applyCollectorReport(ctx context.Context, store storage.Store, req collecto
 			C29Hashrate:           hc.C29Hashrate,
 			Sha3xHashrate:         hc.Sha3xHashrate,
 			PeerIdentityUpdatedAt: hc.PeerIdentityUpdatedAt,
-			ReportedByCollector:   reportedByPtr,
-			ReportBatchID:         &batchID,
-		}); err != nil {
+		})
+		if err != nil {
 			return collectorReportResponse{}, fmt.Errorf("health_checks: record for %s: %w", hc.Address, err)
 		}
-		resp.HealthChecksApplied++
+		if inserted {
+			resp.HealthChecksApplied++
+		} else {
+			resp.HealthChecksDuplicate++
+		}
 	}
 
-	for _, pe := range req.PeerEdges {
+	seenEdges := make(map[[2]uuid.UUID]bool)
+	for i, pe := range req.PeerEdges {
 		fromNode, err := resolver.resolve(pe.FromAddress)
 		if err != nil {
 			return collectorReportResponse{}, fmt.Errorf("peer_edges: %w", err)
@@ -489,10 +512,18 @@ func applyCollectorReport(ctx context.Context, store storage.Store, req collecto
 		if err != nil {
 			return collectorReportResponse{}, fmt.Errorf("peer_edges: %w", err)
 		}
-		if err := store.RecordPeerEdgeObservation(ctx, fromNode.ID, toNode.ID, peerEdgeMeta); err != nil {
+		pair := [2]uuid.UUID{fromNode.ID, toNode.ID}
+		event := pe.event(collector.Name, batchID, i, seenEdges[pair])
+		seenEdges[pair] = true
+		inserted, err := store.RecordReportedEdge(ctx, event, fromNode.ID, toNode.ID)
+		if err != nil {
 			return collectorReportResponse{}, fmt.Errorf("peer_edges: record %s -> %s: %w", pe.FromAddress, pe.ToAddress, err)
 		}
-		resp.PeerEdgesApplied++
+		if inserted {
+			resp.PeerEdgesApplied++
+		} else {
+			resp.PeerEdgesDuplicate++
+		}
 	}
 
 	return resp, nil
