@@ -2,6 +2,10 @@
 
 Tari network peer-topology + node-health mapping tool for mining-pool operators picking peers.
 
+For an existing installation, read [Upgrade and rollback](docs/production-rollout.md)
+before starting a new binary. It covers online index preparation, receiver-first
+rollout, satellite loss limits, and shutdown timing.
+
 ## Architecture
 
 - **Collector service** (`internal/collector`) discovers and probes peers over Tari P2P.
@@ -79,9 +83,8 @@ binary's own flag help text for the loud warning).
 - `cmd/netmap` — metric names: `netmap_<network>_collector_*` (poll-loop health per probe
   source, poll-queue backlog, known-node counts by discovery source, DB health) and
   `netmap_<network>_api_*` (HTTP request counts/latency for the dashboard + JSON API).
-- `cmd/netmap-p2p-responder` — metric names: `netmap_<network>_p2p_responder_*` (connections
-  accepted, handshake/identity-exchange results, get_peers served, substream protocol
-  declines, DB write results).
+- `cmd/netmap-p2p-responder` exposes `netmap_<network>_p2p_responder_*` metrics
+  for the responder, report delivery, queue depth, loss and seed refreshes.
 
 ## Development
 
@@ -93,8 +96,12 @@ gofmt -l .
 go mod tidy
 ```
 
-Storage/API/collector tests exercise a real Postgres database via `TEST_DATABASE_URL` (falling
-back to a sandbox-specific default DSN if unset) and `t.Skip` gracefully if it can't be reached.
+Use a **disposable** database in `TEST_DATABASE_URL`. Integration fixtures truncate
+tables. Fresh migration tests also create and remove temporary databases and
+need `CREATEDB`. A local run without a database can skip integration tests.
+CI checks the inventory, runs migrations first, and requires race tests on
+PostgreSQL 16 and TimescaleDB 2.22.1 with PostgreSQL 16. See
+[the workflow](.github/workflows/ci.yml) for the exact commands and profiles.
 
 See `AGENTS.md` for full conventions.
 
