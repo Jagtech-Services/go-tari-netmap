@@ -23,8 +23,8 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -32,7 +32,6 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -46,6 +45,12 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	addr := flag.String("addr", ":8080", "HTTP listen address (dashboard + JSON API) -- this is normally PROXIED (e.g. by Caddy) to serve the public dashboard; /metrics and /healthz are deliberately NOT served here, see -metrics-addr.")
 	network := flag.String("network", "", "REQUIRED, no default: which deployed instance of this binary this is -- \"mainnet\" or \"testnet\". "+
 		"Both networks' deployments of this exact same binary get scraped into one shared Prometheus backend, so every metric name this binary exposes at /metrics is prefixed netmap_<network>_collector_.../netmap_<network>_api_... "+
@@ -74,11 +79,11 @@ func main() {
 
 	profile, err := networkprofile.Parse(*network, os.Getenv("NETMAP_NETWORK_BYTE"), *walletHTTPEnabled)
 	if err != nil {
-		log.Fatalf("netmap: %v", err)
+		return fmt.Errorf("netmap: %w", err)
 	}
 	metrics, err := newNetmapMetrics(profile.Name)
 	if err != nil {
-		log.Fatalf("netmap: %v", err)
+		return fmt.Errorf("netmap: %w", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -87,7 +92,7 @@ func main() {
 	dsn := storage.DSNFromEnv()
 	store, err := storage.New(ctx, dsn)
 	if err != nil {
-		log.Fatalf("failed to connect to storage: %v", err)
+		return fmt.Errorf("failed to connect to storage: %w", err)
 	}
 	defer store.Close()
 
@@ -95,7 +100,7 @@ func main() {
 	// optional TimescaleDB hypertable step is allowed to fail (logged, not
 	// fatal) — see internal/storage/migrations for why.
 	if err := store.Migrate(ctx); err != nil {
-		log.Fatalf("failed to run migrations: %v", err)
+		return fmt.Errorf("failed to run migrations: %w", err)
 	}
 
 	// Real go-tari-grpc-lib-backed client: talks to Tari base nodes over
@@ -215,12 +220,6 @@ func main() {
 	// not skew this metric.
 	c.OnPollResult = metrics.onPollResult
 
-	go func() {
-		if err := c.Run(ctx); err != nil {
-			log.Printf("collector: run error: %v", err)
-		}
-	}()
-
 	// NETMAP_ADMIN_USER / NETMAP_ADMIN_PASSWORD gate every /admin/*
 	// route (the submission review queue and the poll-now admin tool)
 	// behind HTTP Basic Auth — see internal/adminauth.Wrap. If either
@@ -235,9 +234,13 @@ func main() {
 		log.Printf("NETMAP_ADMIN_USER/NETMAP_ADMIN_PASSWORD not both set — /admin routes are disabled (503)")
 	}
 
-	webHandler, err := web.NewHandler(ctx, store, adminCreds, *dashboardCacheTTL, *walletHTTPEnabled)
+	// Keep request dependencies available through HTTP drain. Stop and join
+	// cache refreshes and queued probes before the deferred store.Close.
+	handlerCtx, stopHandlers := api.WithBackgroundWorkers(context.WithoutCancel(ctx))
+	defer stopHandlers()
+	webHandler, err := web.NewHandler(handlerCtx, store, adminCreds, *dashboardCacheTTL, *walletHTTPEnabled)
 	if err != nil {
-		log.Fatalf("failed to build web handler: %v", err)
+		return fmt.Errorf("failed to build web handler: %w", err)
 	}
 
 	// NETMAP_COLLECTOR_KEYS configures the trusted remote-collector-satellite ingestion
@@ -272,7 +275,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.Handle("/", webHandler)
-	mux.Handle("/api/", http.StripPrefix("/api", api.NewRouter(ctx, store, grpcClient, p2pClient, walletHTTPClient, *walletHTTPEnabled, adminCreds, collectors, *statsCacheTTL, *directoryCacheTTL, *extendedMapCacheTTL)))
+	mux.Handle("/api/", http.StripPrefix("/api", api.NewRouter(handlerCtx, store, grpcClient, p2pClient, walletHTTPClient, *walletHTTPEnabled, adminCreds, collectors, *statsCacheTTL, *directoryCacheTTL, *extendedMapCacheTTL)))
 
 	// instrumentHTTP wraps the whole dashboard+API mux above with httpRequestsTotal/
 	// httpRequestDuration -- see metrics.go's doc comment. This mux is served on *addr (the
@@ -280,52 +283,36 @@ func main() {
 	// the separate -metrics-addr listener below.
 	srv := &http.Server{Addr: *addr, Handler: metrics.instrumentHTTP(mux)}
 
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("server shutdown error: %v", err)
-		}
-	}()
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return fmt.Errorf("netmap: listening on -addr %s: %w", *addr, err)
+	}
+	endpoints := []httpEndpoint{{server: srv, listener: listener, grace: 10 * time.Second}}
+	workers := []func(context.Context) error{c.Run}
 
 	// -metrics-addr is a SEPARATE, opt-in, internal-only listener for /metrics + /healthz --
 	// see this binary's own doc comment and metrics.go's doc comment for why this must never
 	// share *addr's (Caddy-proxied) listener/mux. Empty (the default) disables it entirely,
 	// including the periodic DB-derived-gauge refresh loop below -- a process with metrics
 	// disabled issues none of these extra periodic queries at all.
-	var metricsWG sync.WaitGroup
 	if *metricsAddr != "" {
 		metricsListener, err := net.Listen("tcp", *metricsAddr)
 		if err != nil {
-			log.Fatalf("netmap: listening on -metrics-addr %s: %v", *metricsAddr, err)
+			_ = listener.Close()
+			return fmt.Errorf("netmap: listening on -metrics-addr %s: %w", *metricsAddr, err)
 		}
 		metricsServer := newMetricsServer(store, metrics)
 		log.Printf("netmap: serving /metrics and /healthz on %s (internal-only -- never expose this address publicly)", metricsListener.Addr())
 
-		metricsWG.Add(1)
-		go func() {
-			defer metricsWG.Done()
-			if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("netmap: metrics server error: %v", err)
-			}
-		}()
-
-		go func() {
-			<-ctx.Done()
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer shutdownCancel()
-			_ = metricsServer.Shutdown(shutdownCtx)
-		}()
-
-		go metrics.runMetricsRefreshLoop(ctx, store)
+		endpoints = append(endpoints, httpEndpoint{server: metricsServer, listener: metricsListener, grace: 5 * time.Second})
+		workers = append(workers, func(ctx context.Context) error {
+			metrics.runMetricsRefreshLoop(ctx, store)
+			return nil
+		})
 	}
 
-	log.Printf("go-tari-netmap listening on %s", *addr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("server error: %v", err)
-	}
-	metricsWG.Wait()
+	log.Printf("go-tari-netmap listening on %s", listener.Addr())
+	return serve(ctx, endpoints, workers...)
 }
 
 // parseSeedNodes parses a comma-separated list of seed node addresses,

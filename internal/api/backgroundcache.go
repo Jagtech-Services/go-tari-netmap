@@ -65,9 +65,8 @@ type RefreshFunc[T any] func(ctx context.Context) (T, error)
 // ctx (passed to NewBackgroundCache, NOT the ctx a given Get call is
 // made with) controls the background refresh loop's lifetime once
 // started: when ctx is done, the loop exits for good (no further
-// refreshes -- Get keeps serving whatever was last computed, or will
-// block forever on a Get whose own ctx is never canceled if nothing was
-// EVER successfully computed). ttl <= 0 means "compute once (lazily, on
+// refreshes -- Get keeps serving whatever was last computed, or returns
+// the lifetime context error if the cache never warmed). ttl <= 0 means "compute once (lazily, on
 // first Get), never again" (no periodic ticker at all) -- there is
 // deliberately no "disable caching, recompute on every request" mode
 // anymore now that the request path never recomputes by construction.
@@ -136,9 +135,14 @@ func (c *BackgroundCache[T]) run() {
 // marking the cache ready/valid on success. Returns whether it
 // succeeded.
 func (c *BackgroundCache[T]) refreshOnce() bool {
+	if c.ctx.Err() != nil {
+		return false
+	}
 	v, err := c.refresh(c.ctx)
 	if err != nil {
-		log.Printf("%s: background cache refresh failed, continuing to serve last-known-good value: %v", c.name, err)
+		if c.ctx.Err() == nil {
+			log.Printf("%s: background cache refresh failed, continuing to serve last-known-good value: %v", c.name, err)
+		}
 		return false
 	}
 	c.mu.Lock()
@@ -158,7 +162,7 @@ func (c *BackgroundCache[T]) refreshOnce() bool {
 // giving up. Every call after the first successful compute returns
 // immediately.
 func (c *BackgroundCache[T]) Get(ctx context.Context) (T, error) {
-	c.startOnce.Do(func() { go c.run() })
+	c.startOnce.Do(func() { startWorker(c.ctx, c.run) })
 
 	c.mu.RLock()
 	if c.valid {
@@ -177,5 +181,8 @@ func (c *BackgroundCache[T]) Get(ctx context.Context) (T, error) {
 	case <-ctx.Done():
 		var zero T
 		return zero, ctx.Err()
+	case <-c.ctx.Done():
+		var zero T
+		return zero, c.ctx.Err()
 	}
 }

@@ -131,10 +131,10 @@ func handleCreateWalletNodeSubmission(store storage.Store, walletHTTPClient coll
 		// unauthenticated once wallet-http-enabled is set, so a repeated-submission
 		// flood (e.g. a scanner/bot hitting it right after a restart) must never be able
 		// to spawn unbounded probe goroutines/outbound dials/DB connections -- own
-		// context.Background()-derived timeout (since r.Context() is canceled once this
+		// router-scoped timeout (since r.Context() is canceled once this
 		// handler returns). NOT the enforcement gate -- see handleApproveWalletSubmission.
-		probePool.Submit(func() {
-			probeWalletSubmission(store, walletHTTPClient, submission.ID, req.Host, walletHTTPPort)
+		probePool.Submit(func(ctx context.Context) {
+			probeWalletSubmission(ctx, store, walletHTTPClient, submission.ID, req.Host, walletHTTPPort)
 		})
 
 		writeJSON(w, http.StatusAccepted, submission)
@@ -150,16 +150,16 @@ func handleCreateWalletNodeSubmission(store storage.Store, walletHTTPClient coll
 // approval-gating probe (see handleApproveWalletSubmission for that, which runs its OWN
 // synchronous probe rather than trusting this one's result, since the queue may have sat
 // for a while and conditions may have changed).
-func probeWalletSubmission(store storage.Store, walletHTTPClient collector.NodeClient, id uuid.UUID, host string, port int) {
-	if walletHTTPClient == nil {
+func probeWalletSubmission(ctx context.Context, store storage.Store, walletHTTPClient collector.NodeClient, id uuid.UUID, host string, port int) {
+	if walletHTTPClient == nil || ctx.Err() != nil {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), asyncCheckTimeout)
-	defer cancel()
-
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 	info, err := walletHTTPClient.GetInfo(ctx, target)
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return
+	}
 	reachable := err == nil && info.Reachable
 
 	if err := store.RecordWalletSubmissionProbeResult(ctx, id, reachable); err != nil {

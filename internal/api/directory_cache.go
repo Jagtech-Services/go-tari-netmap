@@ -110,7 +110,12 @@ func (c *directoryCache) load(ctx context.Context, key string, build func(contex
 		work, cancel := context.WithTimeout(c.ctx, directoryTimeout)
 		read = &directoryRead{done: make(chan struct{}), cancel: cancel}
 		c.reads[key] = read
-		go c.fill(work, key, read, build)
+		if !startWorker(work, func() { c.fill(work, key, read, build) }) {
+			delete(c.reads, key)
+			c.mu.Unlock()
+			cancel()
+			return nil, work.Err()
+		}
 	}
 	read.waiters++
 	c.mu.Unlock()
