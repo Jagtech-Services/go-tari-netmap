@@ -1108,16 +1108,19 @@ paths:
         trusted ingestion channel for a remote collector satellite (see
         `cmd/netmap-p2p-responder`) to batch-report confirmed/discovered nodes, health
         checks, and peer edges it observed since its last flush, all keyed by address
-        rather than an internal node UUID. Applied via the SAME storage methods the
-        local collector uses — writes are applied immediately, with no human review
+        rather than an internal node UUID. Writes are applied immediately, with no human review
         queue (a fundamentally different trust model than `POST /api/nodes`).
         Documented here for completeness/internal-team reference only. Every address
         field is validated to reject a private/reserved IP (SSRF hardening). Every
         `confirmed_nodes` entry is always applied with `discovery_source` forced to
         `p2p_discovered` regardless of what the report claims, to prevent a satellite
-        from minting a fully opted-in seed candidate on its own claim. Idempotent per
-        exact request-body bytes (a byte-identical retry is recognized and skipped,
-        not duplicated).
+        from minting a fully opted-in seed candidate on its own claim.
+        New satellites send both `event_id` and `observed_at` for each measurement
+        and preserve them across retries. Each collector and kind has an independent
+        ID namespace. Receipts are retained for 31 days. Future timestamps are
+        capped at receipt time. Legacy clients may omit both fields. Their observations
+        use receipt time and replay detection requires the exact original body and
+        array position. Upgrade the receiver before the satellites.
       requestBody:
         required: true
         content:
@@ -1132,13 +1135,15 @@ paths:
               schema:
                 $ref: "#/components/schemas/CollectorReportResponse"
         "400":
-          description: Malformed JSON body, or an item failed validation (well-formedness checked for the WHOLE batch before anything is applied).
+          description: Malformed JSON or invalid item. For decoded batches, health_checks_rejected and peer_edges_rejected count all rejected measurements. No writes occur.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
         "401":
           description: Missing/invalid X-Collector-Key header.
+        "413":
+          description: Report exceeds 32 MiB.
         "500":
           description: Store failure partway through applying the batch.
           content:
@@ -1961,6 +1966,14 @@ components:
       type: object
       required: [address, reachable, probe_source]
       properties:
+        event_id:
+          type: string
+          format: uuid
+          description: Stable nonzero ID for this measurement. Required with observed_at.
+        observed_at:
+          type: string
+          format: date-time
+          description: Original observation time. Required with event_id.
         address:
           type: string
         reachable:
@@ -1992,6 +2005,14 @@ components:
       type: object
       required: [from_address, to_address]
       properties:
+        event_id:
+          type: string
+          format: uuid
+          description: Stable nonzero ID for this measurement. Required with observed_at.
+        observed_at:
+          type: string
+          format: date-time
+          description: Original observation time. Required with event_id.
         from_address:
           type: string
         to_address:
@@ -2012,7 +2033,15 @@ components:
           type: integer
         health_checks_applied:
           type: integer
+          description: Newly inserted health checks.
         peer_edges_applied:
           type: integer
+          description: Newly inserted edge observations.
+        health_checks_duplicate:
+          type: integer
+          description: Replayed health checks. Omitted when zero.
+        peer_edges_duplicate:
+          type: integer
+          description: Replayed edge observations. Omitted when zero.
         self_identity_tagged:
           type: integer

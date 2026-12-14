@@ -223,3 +223,15 @@ func (s *Store) ApprovePendingWalletSubmission(ctx context.Context, id uuid.UUID
 func (s *Store) RejectPendingWalletSubmission(ctx context.Context, id uuid.UUID, reason *string) error {
 	return errNotSupported
 }
+
+// These operations are exclusive to central receipt storage. Satellites
+// enqueue observations through RecordHealthCheck and RecordPeerEdgeObservation.
+func (s *Store) RecordReportedHealth(ctx context.Context, event storage.ReportEvent, in storage.HealthCheckInput) (bool, error) {
+	return false, errNotSupported
+}
+func (s *Store) RecordReportedEdge(ctx context.Context, event storage.ReportEvent, from, to uuid.UUID) (bool, error) {
+	return false, errNotSupported
+}
+func (s *Store) PruneReportReceipts(ctx context.Context, before time.Time, batchSize int) (int64, error) {
+	return 0, errNotSupported
+}

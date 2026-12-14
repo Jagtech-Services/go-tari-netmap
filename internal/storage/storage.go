@@ -149,6 +149,11 @@ type Store interface {
 	// RecordHealthCheck inserts one health-check result row.
 	RecordHealthCheck(ctx context.Context, in HealthCheckInput) error
 
+	// Reported measurements return true only when a new observation was persisted.
+	RecordReportedHealth(ctx context.Context, event ReportEvent, in HealthCheckInput) (bool, error)
+	RecordReportedEdge(ctx context.Context, event ReportEvent, from, to uuid.UUID) (bool, error)
+	PruneReportReceipts(ctx context.Context, before time.Time, batchSize int) (int64, error)
+
 	// GetNodeHistory returns the most recent limit health checks for a
 	// node, newest first.
 	GetNodeHistory(ctx context.Context, nodeID uuid.UUID, limit int) ([]HealthCheck, error)
@@ -1229,30 +1234,20 @@ func (s *pgStore) RecordHealthCheck(ctx context.Context, in HealthCheckInput) er
 		return fmt.Errorf("storage: probe_source is required")
 	}
 
-	// Idempotency check (Fix 3, see 0012_report_batch_idempotency.sql's doc comment for why
-	// this is a plain existence check rather than a DB-level unique constraint + ON
-	// CONFLICT, unlike RecordPeerEdgeObservation below): a byte-identical retry of the same
-	// collector report batch carries the same ReportBatchID, and if a row for
-	// (node_id, report_batch_id) already exists, this retry already applied -- skip it
-	// rather than inserting a duplicate.
+	// Preserve the original one-call-per-node/batch Store contract for
+	// direct users while making the check and insert atomic.
 	if in.ReportBatchID != nil {
-		var exists bool
-		if err := s.pool.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM node_health WHERE node_id = $1 AND report_batch_id = $2)
-		`, in.NodeID, *in.ReportBatchID).Scan(&exists); err != nil {
-			return fmt.Errorf("storage: check report_batch_id idempotency: %w", err)
+		ev := ReportEvent{ID: uuid.NewSHA1(*in.ReportBatchID, in.NodeID[:]), BatchID: *in.ReportBatchID}
+		if in.ReportedByCollector != nil {
+			ev.Collector = *in.ReportedByCollector
 		}
-		if exists {
-			return nil
-		}
+		_, err := s.RecordReportedHealth(ctx, ev, in)
+		return err
 	}
 
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO node_health (
-			node_id, ts, reachable, probe_source, height, chain_tip_height, version,
-			latency_ms, rxt_hashrate, c29_hashrate, sha3x_hashrate, peer_identity_updated_at,
-			reported_by_collector, report_batch_id
-		) VALUES ($1, now(), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		INSERT INTO node_health (`+healthColumns+`
+	) VALUES ($1, now(), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 	`, in.NodeID, in.Reachable, string(in.ProbeSource), in.Height, in.ChainTipHeight, in.Version,
 		in.LatencyMS, in.RxtHashrate, in.C29Hashrate, in.Sha3xHashrate, in.PeerIdentityUpdatedAt,
 		in.ReportedByCollector, in.ReportBatchID,
