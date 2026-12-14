@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -109,8 +110,16 @@ func TestDashboardBatchReadParity(t *testing.T) {
 	if nodes, err := s.GetNodes(ctx, nil); err != nil || len(nodes) != 0 {
 		t.Fatalf("empty batch = %+v, %v", nodes, err)
 	}
-	if _, err := s.GetNodes(ctx, []uuid.UUID{n.ID, uuid.Nil}); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("missing ID returned %v", err)
+	if nodes, err := s.GetNodes(ctx, []uuid.UUID{n.ID, uuid.Nil}); err != nil || len(nodes) != 1 || nodes[n.ID].ID != n.ID {
+		t.Fatalf("sparse batch = %+v, %v", nodes, err)
+	}
+	if nodes, err := s.GetNodes(ctx, []uuid.UUID{uuid.Nil}); err != nil || len(nodes) != 0 {
+		t.Fatalf("no surviving IDs = %+v, %v", nodes, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.GetNodes(cancelled, ids); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled batch lost its query error: %v", err)
 	}
 	for _, limit := range []int{1, 3, 0} {
 		checks, err := s.GetNodeHistoryForNodes(ctx, ids, limit)

@@ -7,8 +7,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// GetNodes is the batch form of GetNode. A missing ID returns ErrNotFound,
-// including when the corresponding identity was merged between reads.
+// GetNodes returns one entry for each requested identity still present.
+// A merge can retire IDs between a ranking query and this batch lookup.
 func (s *pgStore) GetNodes(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]Node, error) {
 	out := make(map[uuid.UUID]Node, len(ids))
 	if len(ids) == 0 {
@@ -28,11 +28,6 @@ func (s *pgStore) GetNodes(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("storage: get nodes: %w", err)
-	}
-	for _, id := range ids {
-		if _, ok := out[id]; !ok {
-			return nil, ErrNotFound
-		}
 	}
 	return out, nil
 }

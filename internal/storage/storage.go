@@ -147,7 +147,8 @@ type Store interface {
 	// for callers that only need a count without fetching every matching row.
 	CountNodes(ctx context.Context, filter NodeFilter) (int, error)
 
-	// Central read paths batch dashboard rows, map candidates and aggregates.
+	// GetNodes returns the requested identities still present at read time.
+	// Missing or merged IDs are omitted from the result.
 	GetNodes(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]Node, error)
 	VisitNodeCapabilities(ctx context.Context, visit func(source DiscoverySource, confirmed bool, addresses []string)) error
 	CollectorCounts(ctx context.Context) (CollectorCounts, error)
