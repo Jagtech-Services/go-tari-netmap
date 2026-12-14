@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -894,17 +895,25 @@ func (s *pgStore) RecordHealthCheck(ctx context.Context, in HealthCheckInput) er
 		return err
 	}
 
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO node_health (`+healthColumns+`
-	) VALUES ($1, now(), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-	`, in.NodeID, in.Reachable, string(in.ProbeSource), in.Height, in.ChainTipHeight, in.Version,
-		in.LatencyMS, in.RxtHashrate, in.C29Hashrate, in.Sha3xHashrate, in.PeerIdentityUpdatedAt,
-		in.ReportedByCollector, in.ReportBatchID,
-	)
-	if err != nil {
-		return fmt.Errorf("storage: record health check: %w", err)
+	// Creating a TimescaleDB chunk can deadlock with a confirmation that
+	// already holds a lock on the referenced node. This INSERT is its own
+	// transaction. Retry only a known rollback, never an ambiguous outcome.
+	for attempt := 1; ; attempt++ {
+		_, err := s.pool.Exec(ctx, `
+			INSERT INTO node_health (`+healthColumns+`
+		) VALUES ($1, now(), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		`, in.NodeID, in.Reachable, string(in.ProbeSource), in.Height, in.ChainTipHeight, in.Version,
+			in.LatencyMS, in.RxtHashrate, in.C29Hashrate, in.Sha3xHashrate, in.PeerIdentityUpdatedAt,
+			in.ReportedByCollector, in.ReportBatchID,
+		)
+		if err == nil {
+			return nil
+		}
+		var pg *pgconn.PgError
+		if attempt >= 3 || ctx.Err() != nil || !errors.As(err, &pg) || (pg.Code != "40P01" && pg.Code != "40001") {
+			return fmt.Errorf("storage: record health check: %w", err)
+		}
 	}
-	return nil
 }
 
 // healthCheckSelectColumns is the column list (in scan order) shared by
