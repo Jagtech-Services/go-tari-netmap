@@ -94,29 +94,8 @@ func scrubForDisplay(n storage.Node, addrs []storage.NodeAddress) scrubbedView {
 	}
 }
 
-// dashboardCounts summarizes the node population by discovery source and
-// by privacy-relevant capability for the dashboard header.
-type dashboardCounts struct {
-	Total    int
-	P2P      int
-	Registry int
-	Both     int
-
-	Confirmed       int
-	Unconfirmed     int
-	OnionCapable    int
-	ClearnetCapable int
-	ClearnetOnly    int
-
-	// Confirmed24h is the number of confirmed nodes reachable at
-	// least once in the last 24 hours (see api.NodeCounts.Confirmed24h
-	// / api.FetchConfirmed24h) — a separate DB-backed count from
-	// Confirmed above, which stays the lifetime, unfiltered confirmed
-	// total. Populated by buildNodeTableData via its own
-	// store.CountNodes call, independent of the reachableSince
-	// parameter that filters the paginated table rows.
-	Confirmed24h int
-}
+// dashboardCounts is the same unfiltered summary as GET /api/v1/stats.
+type dashboardCounts = api.NodeCounts
 
 // dashboardNodeRow is one row of a node table (the dashboard's or
 // /network's), combining node data with its most recent health-check
@@ -324,12 +303,8 @@ const nodeEdgesLimit = 50
 // dashboardNodeRow.LikelyDead's doc comment).
 const dashboardRowHistoryLimit = 1
 
-// networkRowHistoryLimit is the number of history rows
-// buildNodeTableData fetches per row on /network — enough to also
-// compute computeLikelyDead's "3+ probes, zero successes" heuristic per
-// row, at the cost of a slightly larger per-row GetNodeHistory call
-// (still one query per visible row, same as the dashboard's, just with
-// a bigger LIMIT).
+// networkRowHistoryLimit supplies each /network row with the three
+// recent probes needed for computeLikelyDead, in one batch per page.
 const networkRowHistoryLimit = 3
 
 // dashboardReachableWindow is the display-layer cutoff for "reachable
@@ -392,162 +367,25 @@ func computeLikelyDead(history []storage.HealthCheck) bool {
 	return storage.IsLikelyDead(history)
 }
 
-// DefaultDashboardCountsCacheTTL is the default refresh interval
-// dashboardCountsCache is built with when the caller doesn't override
-// it — 60s, matching internal/api's DefaultStatsCacheTTL (per Alex's
-// explicit direction to bring every whole-population cache in this
-// codebase to the same 60s background-refresh interval — see that
-// constant's doc comment for the full prod-incident rationale: both
-// caches bound the exact same underlying whole-population
-// ListNodes/ListNodeAddressesForNodes query cost, just for different
-// consumers (the JSON GET /v1/stats endpoint there, the HTML GET / and
-// GET /network dashboard routes here).
-// cmd/netmap's -dashboard-cache-ttl flag defaults to this exact value.
+// DefaultDashboardCountsCacheTTL matches the stats cache refresh cadence.
 const DefaultDashboardCountsCacheTTL = 60 * time.Second
 
-// dashboardCountsSnapshot bundles everything dashboardCountsCache's
-// background goroutine recomputes in one round trip: the
-// whole-population dashboardCounts, the addrsByNode map that feeds both
-// it and every node table row's privacy-scrubbed capability fields (see
-// buildNodeTableData), and store.NetworkHeight's result (height + node
-// count) — all three come from the exact same cache entry/refresh cycle
-// rather than three independent ones, since GET / and GET /network both
-// need all three together on every request.
+// dashboardCountsSnapshot retains only the summary cards and height.
+// Row addresses are fetched for the current page and never retained
+// across requests, including when the summary hasn't refreshed yet.
 type dashboardCountsSnapshot struct {
 	counts                 dashboardCounts
-	addrsByNode            map[uuid.UUID][]storage.NodeAddress
 	networkHeight          *int64
 	networkHeightNodeCount int
 }
 
-// dashboardCountsCache is a background-refresh cache (see
-// api.BackgroundCache) for the whole-population dashboardCounts +
-// addrsByNode + NetworkHeight round trip that GET / (handleDashboard)
-// and GET /network (handleFullNetwork) both need, unpaginated and
-// identical regardless of which route triggered it. A single
-// long-lived goroutine (started in NewHandler) owns recomputing this on
-// its own ticker; buildNodeTableData below only ever reads the last-
-// computed value via Get, never recomputes on the request path.
-//
-// One instance is created per NewHandler call (i.e. once per process)
-// and passed to BOTH handleDashboard and handleFullNetwork — this is
-// deliberately ONE shared cache, not two: both routes read the exact
-// same background-refreshed snapshot, since they'd otherwise be asking
-// for the exact same queries' results twice over.
-//
-// Real prod incident this -- and internal/api's identically-shaped
-// statsCache/extendedMapCache -- fixes (see
-// internal/api.DefaultStatsCacheTTL's doc comment for the full
-// SIGQUIT-goroutine-dump evidence): the OLD on-demand, recompute-on-
-// cache-miss version of this cache's "accepted tradeoff" of not
-// deduplicating concurrent misses was wrong at prod's 115k+-node
-// population size -- every process restart (cache cold) plus real
-// polling traffic could let several concurrent GET //GET /network
-// requests each independently run the full whole-population query and
-// each hold their own huge result set in memory at once. A
-// background-refresh cache makes that structurally impossible: there's
-// only ever one in-flight compute, run by the background goroutine,
-// never by an HTTP request.
+// dashboardCountsCache is shared by / and /network. The background worker
+// owns the population summaries, preventing concurrent cold recomputes.
 type dashboardCountsCache = api.BackgroundCache[dashboardCountsSnapshot]
 
-// computeWholePopulationCounts performs the actual whole-population
-// ListNodes/ListNodeAddressesForNodes/CountNodes round trip that
-// dashboardCountsCache wraps — called only by that cache's own
-// background refresh goroutine (see NewHandler's dashboardCountsCache
-// construction), never directly by a request handler. Unchanged from
-// what this package always did inline before the cache was added: same
-// queries, same ComputeNodeCounts computation, same Confirmed24h
-// CountNodes call. Returns addrsByNode too since buildNodeTableData's
-// per-row rendering needs it for whichever nodes end up in the current
-// page — its keys are a superset of every possible page's node IDs, so
-// it's cached and reused across both the whole-population counts pass
-// and every paginated request within the TTL window, never
-// reintroducing a per-node ListNodeAddresses N+1.
-func computeWholePopulationCounts(ctx context.Context, store storage.Store) (dashboardCounts, map[uuid.UUID][]storage.NodeAddress, error) {
-	var counts dashboardCounts
-
-	// Unpaginated: dashboardCounts must reflect the WHOLE population,
-	// never just the current page or any ReachableSince filter. This is
-	// a separate query from the paginated one used for the rows in
-	// buildNodeTableData, deliberately NOT reusing its
-	// LIMIT/OFFSET/ReachableSince.
-	allNodes, err := store.ListNodes(ctx, storage.NodeFilter{})
-	if err != nil {
-		return counts, nil, err
-	}
-
-	allNodeIDs := make([]uuid.UUID, len(allNodes))
-	for i, n := range allNodes {
-		allNodeIDs[i] = n.ID
-	}
-	addrsByNode, err := store.ListNodeAddressesForNodes(ctx, allNodeIDs)
-	if err != nil {
-		return counts, nil, err
-	}
-
-	// Shared with the JSON GET /api/v1/stats endpoint (internal/api's
-	// ComputeNodeCounts) rather than reimplementing this
-	// counts-by-discovery-source/confirmation/capability loop here —
-	// see its doc comment.
-	nc := api.ComputeNodeCounts(allNodes, addrsByNode)
-	counts = dashboardCounts{
-		Total:    nc.Total,
-		P2P:      nc.P2P,
-		Registry: nc.Registry,
-		Both:     nc.Both,
-
-		Confirmed:       nc.Confirmed,
-		Unconfirmed:     nc.Unconfirmed,
-		OnionCapable:    nc.OnionCapable,
-		ClearnetCapable: nc.ClearnetCapable,
-		ClearnetOnly:    nc.ClearnetOnly,
-	}
-
-	// Confirmed24h: confirmed nodes reachable at least once in the
-	// last 24 hours. Same DB-backed approach as internal/api/stats.go's
-	// FetchConfirmed24h — a dedicated store.CountNodes call, using its
-	// own cutoff24h local var, deliberately independent of any
-	// per-request ReachableSince filter (which only ever filters the
-	// paginated table rows, never this whole-population summary
-	// count).
-	confirmedTrue := true
-	cutoff24h := time.Now().Add(-24 * time.Hour)
-	confirmed24h, err := store.CountNodes(ctx, storage.NodeFilter{Confirmed: &confirmedTrue, ReachableSince: &cutoff24h})
-	if err != nil {
-		return counts, nil, err
-	}
-	counts.Confirmed24h = confirmed24h
-
-	return counts, addrsByNode, nil
-}
-
-// buildNodeTableData fetches the whole-population dashboardCounts
-// (Total/P2P/Registry/Both/Confirmed/Unconfirmed/OnionCapable/
-// ClearnetCapable/ClearnetOnly — always unfiltered, regardless of
-// reachableSince), store.NetworkHeight's result (height + node count),
-// plus a paginated page of dashboardNodeRow for a node table.
-// reachableSince nil means no filter (the full node population, for
-// /network); non-nil applies that cutoff (the main dashboard's
-// dashboardReachableWindow liveness view). page/limit/offset drive the
-// SQL-level LIMIT/OFFSET of the paginated page; historyLimit controls
-// how many HealthCheck rows are fetched per row (see
-// dashboardRowHistoryLimit/networkRowHistoryLimit) — LatestHealth only
-// ever needs the most recent one, but computeLikelyDead needs at least
-// 3 to ever return true.
-//
-// This is shared, extract-don't-change logic behind both
-// handleDashboard and handleFullNetwork: same whole-population counts
-// and NetworkHeight queries, same per-row scrub+history+pagination-math
-// shape, differing only in the ReachableSince filter and historyLimit
-// each passes in.
-//
-// The whole-population counts/addrsByNode/NetworkHeight snapshot is
-// served from the background-refresh dashboardCountsCache (see its doc
-// comment) via cache.Get(ctx) — this function never recomputes it
-// itself; a single background goroutine (started in NewHandler) owns
-// that. The paginated LIMIT/OFFSET row fetch below is completely
-// separate from this cache either way, and still runs on every
-// request.
+// buildNodeTableData fetches one page and batches its addresses and most
+// recent probes. A non-nil reachableSince restricts only the table and its
+// pagination. The unfiltered summary cards come from the shared cache.
 func buildNodeTableData(ctx context.Context, store storage.Store, cache *dashboardCountsCache, reachableSince *time.Time, page, limit, offset, historyLimit int) (dashboardCounts, []dashboardNodeRow, nodeTablePagination, *int64, int, error) {
 	var pagination nodeTablePagination
 
@@ -555,20 +393,38 @@ func buildNodeTableData(ctx context.Context, store storage.Store, cache *dashboa
 	if err != nil {
 		return dashboardCounts{}, nil, pagination, nil, 0, err
 	}
-	counts, addrsByNode, networkHeight, networkHeightNodeCount :=
-		snapshot.counts, snapshot.addrsByNode, snapshot.networkHeight, snapshot.networkHeightNodeCount
-
-	// Paginated: the actual SQL-level LIMIT/OFFSET query backing the
-	// node table rows shown on this page, restricted to reachableSince
-	// if non-nil. This is a display-only cut when non-nil — the
-	// whole-population counts above are deliberately built from the
-	// unfiltered allNodes query and never use this filter.
+	counts := snapshot.counts
 	pageNodes, err := store.ListNodes(ctx, storage.NodeFilter{ReachableSince: reachableSince, Limit: limit, Offset: offset})
 	if err != nil {
 		return counts, nil, pagination, nil, 0, err
 	}
 
-	var rows []dashboardNodeRow
+	filteredTotal := counts.Total
+	if reachableSince != nil {
+		filteredTotal, err = store.CountNodes(ctx, storage.NodeFilter{ReachableSince: reachableSince})
+		if err != nil {
+			return counts, nil, pagination, nil, 0, err
+		}
+	}
+
+	ids := make([]uuid.UUID, len(pageNodes))
+	for i, n := range pageNodes {
+		ids[i] = n.ID
+	}
+	var addrsByNode map[uuid.UUID][]storage.NodeAddress
+	var historyByNode map[uuid.UUID][]storage.HealthCheck
+	if len(ids) > 0 {
+		addrsByNode, err = store.ListNodeAddressesForNodes(ctx, ids)
+		if err != nil {
+			return counts, nil, pagination, nil, 0, err
+		}
+		historyByNode, err = store.GetNodeHistoryForNodes(ctx, ids, historyLimit)
+		if err != nil {
+			return counts, nil, pagination, nil, 0, err
+		}
+	}
+
+	rows := make([]dashboardNodeRow, 0, len(pageNodes))
 	for _, n := range pageNodes {
 		view := scrubForDisplay(n, addrsByNode[n.ID])
 		row := dashboardNodeRow{
@@ -577,29 +433,12 @@ func buildNodeTableData(ctx context.Context, store storage.Store, cache *dashboa
 			Capabilities:    view.Capabilities,
 			PublicAddresses: view.PublicAddresses,
 		}
-		history, err := store.GetNodeHistory(ctx, n.ID, historyLimit)
-		if err != nil {
-			return counts, nil, pagination, nil, 0, err
-		}
+		history := historyByNode[n.ID]
 		if len(history) > 0 {
 			row.LatestHealth = &history[0]
 		}
 		row.LikelyDead = computeLikelyDead(history)
 		rows = append(rows, row)
-	}
-
-	// filteredTotal is the size of the SAME reachableSince-filtered set
-	// pageNodes is a page of, used only for its len() as pagination
-	// metadata below. When reachableSince is nil, that set IS the whole
-	// population, so counts.Total (already computed above) can be
-	// reused directly instead of firing a second identical query.
-	filteredTotal := counts.Total
-	if reachableSince != nil {
-		filteredNodes, err := store.ListNodes(ctx, storage.NodeFilter{ReachableSince: reachableSince})
-		if err != nil {
-			return counts, nil, pagination, nil, 0, err
-		}
-		filteredTotal = len(filteredNodes)
 	}
 
 	pagination.Page = page
@@ -614,7 +453,7 @@ func buildNodeTableData(ctx context.Context, store storage.Store, cache *dashboa
 	pagination.HasNextPage = offset+len(pageNodes) < filteredTotal
 	pagination.NextPage = page + 1
 
-	return counts, rows, pagination, networkHeight, networkHeightNodeCount, nil
+	return counts, rows, pagination, snapshot.networkHeight, snapshot.networkHeightNodeCount, nil
 }
 
 // parseNodeTablePageParams parses the `?page=`/`?limit=` query params
@@ -713,7 +552,7 @@ func NewHandler(ctx context.Context, store storage.Store, adminCreds adminauth.C
 	// own ttl-interval ticker; both handlers below only ever read the
 	// last-computed snapshot via Get.
 	countsCache := api.NewBackgroundCache(ctx, "dashboard-counts", dashboardCountsCacheTTL, func(ctx context.Context) (dashboardCountsSnapshot, error) {
-		counts, addrsByNode, err := computeWholePopulationCounts(ctx, store)
+		counts, err := api.FetchNodeCounts(ctx, store)
 		if err != nil {
 			return dashboardCountsSnapshot{}, err
 		}
@@ -723,7 +562,6 @@ func NewHandler(ctx context.Context, store storage.Store, adminCreds adminauth.C
 		}
 		return dashboardCountsSnapshot{
 			counts:                 counts,
-			addrsByNode:            addrsByNode,
 			networkHeight:          networkHeight,
 			networkHeightNodeCount: networkHeightNodeCount,
 		}, nil
@@ -802,42 +640,12 @@ func handleDashboard(tmpl *template.Template, store storage.Store, countsCache *
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		for _, nd := range degrees {
-			n, err := store.GetNode(ctx, nd.NodeID)
+		if len(degrees) > 0 {
+			data.TopPeered, err = buildTopPeeredRows(ctx, store, degrees)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			// Exclude role=collector-tagged nodes (see api.IsCollectorRole) -- a remote
-			// collector satellite's own advertised identity must never be recommended as a
-			// peer, on the dashboard's top-peered panel any more than on the API's own GET
-			// /topology/top-peered (which already excludes it -- this was the gap: this
-			// package read the same underlying storage.TopPeeredNodes data unfiltered).
-			if api.IsCollectorRole(n.Tags) {
-				continue
-			}
-			addrs, err := store.ListNodeAddresses(ctx, nd.NodeID)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			view := scrubForDisplay(n, addrs)
-			data.TopPeered = append(data.TopPeered, topPeeredRow{
-				ID:                    nd.NodeID,
-				Identity:              view.Identity,
-				Capabilities:          view.Capabilities,
-				PublicAddresses:       view.PublicAddresses,
-				Degree:                nd.Degree,
-				InDegree:              nd.InDegree,
-				OutDegree:             nd.OutDegree,
-				OnionPeerCount:        nd.OnionPeerCount,
-				ClearnetPeerCount:     nd.ClearnetPeerCount,
-				LiveDegree:            nd.LiveDegree,
-				LiveInDegree:          nd.LiveInDegree,
-				LiveOutDegree:         nd.LiveOutDegree,
-				LiveOnionPeerCount:    nd.LiveOnionPeerCount,
-				LiveClearnetPeerCount: nd.LiveClearnetPeerCount,
-			})
 		}
 
 		if err := tmpl.ExecuteTemplate(w, "index.html.tmpl", data); err != nil {
@@ -846,12 +654,54 @@ func handleDashboard(tmpl *template.Template, store storage.Store, countsCache *
 	}
 }
 
+// buildTopPeeredRows preserves the ranking and collector exclusion while
+// fetching identities and addresses with two bounded batch reads.
+func buildTopPeeredRows(ctx context.Context, store storage.Store, degrees []storage.NodeDegree) ([]topPeeredRow, error) {
+	ids := make([]uuid.UUID, len(degrees))
+	for i, nd := range degrees {
+		ids[i] = nd.NodeID
+	}
+	nodes, err := store.GetNodes(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	addrs, err := store.ListNodeAddressesForNodes(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]topPeeredRow, 0, len(degrees))
+	for _, nd := range degrees {
+		n := nodes[nd.NodeID]
+		if api.IsCollectorRole(n.Tags) {
+			continue
+		}
+		view := scrubForDisplay(n, addrs[nd.NodeID])
+		rows = append(rows, topPeeredRow{
+			ID:                    nd.NodeID,
+			Identity:              view.Identity,
+			Capabilities:          view.Capabilities,
+			PublicAddresses:       view.PublicAddresses,
+			Degree:                nd.Degree,
+			InDegree:              nd.InDegree,
+			OutDegree:             nd.OutDegree,
+			OnionPeerCount:        nd.OnionPeerCount,
+			ClearnetPeerCount:     nd.ClearnetPeerCount,
+			LiveDegree:            nd.LiveDegree,
+			LiveInDegree:          nd.LiveInDegree,
+			LiveOutDegree:         nd.LiveOutDegree,
+			LiveOnionPeerCount:    nd.LiveOnionPeerCount,
+			LiveClearnetPeerCount: nd.LiveClearnetPeerCount,
+		})
+	}
+	return rows, nil
+}
+
 // handleFullNetwork serves GET /network: the complete, unfiltered node
 // population (all nodes, paginated — no ReachableSince filter), as a
 // companion to handleDashboard's "/" view, which only shows nodes
 // reachable within dashboardReachableWindow. This is the "show me
 // everything, including likely-dead/stale nodes" view, so its
-// per-row history fetch uses networkRowHistoryLimit (3, not 1) to also
+// history batch uses networkRowHistoryLimit (3) to also
 // compute each row's LikelyDead badge via computeLikelyDead. It
 // deliberately has no "top peered" panel — that stays exclusively on
 // the main dashboard (see networkData's doc comment) — but does reuse

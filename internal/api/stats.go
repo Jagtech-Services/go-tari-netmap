@@ -36,85 +36,68 @@ type NodeCounts struct {
 	Confirmed24h int
 }
 
-// ComputeNodeCounts computes NodeCounts from an already-fetched slice of
-// nodes and their addresses (see storage.Store.ListNodeAddressesForNodes
-// for addrsByNode's shape). It takes already-loaded data rather than
-// fetching internally so callers that also need nodes/addrsByNode for
-// something else (like internal/web's buildNodeTableData, which needs
-// them to render per-row table data too) can share a single
-// ListNodes/ListNodeAddressesForNodes round trip instead of querying
-// twice; handleStats below, which has no other use for that data, fetches
-// it itself just for this call.
-//
-// Confirmed/OnionCapable/ClearnetCapable/ClearnetOnly are derived via
-// ScrubNode — the same single source of truth the rest of this
-// package's privacy contract runs through — rather than reimplementing
-// that classification here.
+// ComputeNodeCounts summarizes previously loaded nodes. This is also a
+// reference for FetchNodeCounts, whose streaming query avoids retaining the
+// full node list or a population-sized address map.
 func ComputeNodeCounts(nodes []storage.Node, addrsByNode map[uuid.UUID][]storage.NodeAddress) NodeCounts {
 	var counts NodeCounts
-
 	for _, n := range nodes {
-		counts.Total++
-		switch n.DiscoverySource {
-		case storage.DiscoverySourceP2P:
-			counts.P2P++
-		case storage.DiscoverySourceRegistry:
-			counts.Registry++
-		case storage.DiscoverySourceBoth:
-			counts.Both++
-		}
-
-		pn := ScrubNode(n, addrsByNode[n.ID])
-		if len(pn.PublicKey) > 0 {
-			counts.Confirmed++
-		} else {
-			counts.Unconfirmed++
-		}
-		if pn.HasOnion {
-			counts.OnionCapable++
-		}
-		if pn.HasIPv4 || pn.HasIPv6 {
-			counts.ClearnetCapable++
-		}
-		if (pn.HasIPv4 || pn.HasIPv6) && !pn.HasOnion {
-			counts.ClearnetOnly++
-		}
+		counts.add(n.DiscoverySource, len(n.PublicKey) > 0, addressStrings(n, addrsByNode[n.ID]))
 	}
-
 	return counts
 }
 
-// FetchNodeCounts is ComputeNodeCounts's fetch-then-compute convenience
-// wrapper for callers (handleStats below, and cmd/netmap's own Prometheus
-// collector-metrics gauges, see cmd/netmap/metrics.go's netmapMetrics.refresh)
-// that have no other use for the underlying nodes/addrsByNode data and just
-// want the whole-population counts. Exported so cmd/netmap can reuse this
-// exact query/computation for its known-node-count gauges rather than
-// duplicating the ListNodes/ListNodeAddressesForNodes/ComputeNodeCounts
-// round trip.
+// add uses ScrubNode's host classifier. Multiple addresses contribute at
+// most one count per capability for each node.
+func (counts *NodeCounts) add(source storage.DiscoverySource, confirmed bool, addresses []string) {
+	counts.Total++
+	switch source {
+	case storage.DiscoverySourceP2P:
+		counts.P2P++
+	case storage.DiscoverySourceRegistry:
+		counts.Registry++
+	case storage.DiscoverySourceBoth:
+		counts.Both++
+	}
+	if confirmed {
+		counts.Confirmed++
+	} else {
+		counts.Unconfirmed++
+	}
+
+	var onion, clearnet bool
+	for _, address := range addresses {
+		switch classifyAddress(address) {
+		case addrKindOnion:
+			onion = true
+		case addrKindIPv4, addrKindIPv6:
+			clearnet = true
+		}
+	}
+	if onion {
+		counts.OnionCapable++
+	}
+	if clearnet {
+		counts.ClearnetCapable++
+		if !onion {
+			counts.ClearnetOnly++
+		}
+	}
+}
+
+// FetchNodeCounts streams the population summary for the stats and
+// dashboard refreshers. Availability depends on probe history and is
+// counted separately using the same predicate as the dashboard table.
 func FetchNodeCounts(ctx context.Context, store storage.Store) (NodeCounts, error) {
-	nodes, err := store.ListNodes(ctx, storage.NodeFilter{})
-	if err != nil {
+	var counts NodeCounts
+	if err := store.VisitNodeCapabilities(ctx, counts.add); err != nil {
 		return NodeCounts{}, err
 	}
-
-	nodeIDs := make([]uuid.UUID, len(nodes))
-	for i, n := range nodes {
-		nodeIDs[i] = n.ID
-	}
-	addrsByNode, err := store.ListNodeAddressesForNodes(ctx, nodeIDs)
-	if err != nil {
-		return NodeCounts{}, err
-	}
-
-	counts := ComputeNodeCounts(nodes, addrsByNode)
-
 	confirmed24h, err := FetchConfirmed24h(ctx, store)
 	if err != nil {
 		return NodeCounts{}, err
 	}
 	counts.Confirmed24h = confirmed24h
-
 	return counts, nil
 }
 

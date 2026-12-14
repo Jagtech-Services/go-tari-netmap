@@ -10,10 +10,8 @@ import (
 	"github.com/Jagtech-Services/go-tari-netmap/internal/storage"
 )
 
-// MapNode is one entry of the GET /nodes/map response body: a
-// privacy-scrubbed, geo-resolved projection of a node already returned
-// (with its real address(es)) by GET /nodes -- see isMapEligible's doc
-// comment for exactly why this is not a new privacy exposure.
+// MapNode is the public map projection of an owner-tagged node with a
+// cached IPv4 location. It contains no raw address.
 type MapNode struct {
 	NodeID    uuid.UUID `json:"node_id"`
 	Label     string    `json:"label"`
@@ -24,26 +22,9 @@ type MapNode struct {
 	HasOnion  bool      `json:"has_onion"`
 }
 
-// isMapEligible reports whether n belongs to the /map feature's
-// population (see BRIEF.md's Scope section 1): tags["owner"] set to a
-// non-empty string (collector.HasOwnerTag -- the exact predicate
-// factored out of collector.isPoolOwned specifically for this reuse,
-// see its doc comment) AND at least one known IPv4 address
-// (firstIPv4Address).
-//
-// Per BRIEF.md's "Why this population specifically": a node's real
-// address is only ever exposed via GET /nodes when DiscoverySource is
-// registry_submitted or both -- i.e. the owner opted in via the public
-// submission form -- and tags["owner"] is likewise only ever set via
-// that exact same opt-in path (see handleApproveSubmission in api.go:
-// `tags["owner"] = *submission.OwnerTag`). So this predicate selects
-// EXACTLY the already-consented, already-address-visible population:
-// GET /nodes/map (see handleNodesMap below) returns the SAME addresses
-// (projected as lat/lon instead of a raw IP string) that GET /nodes
-// already exposes for every one of these nodes today. This is not a
-// new privacy exposure -- do not "fix" this by running isMapEligible's
-// candidates through ScrubNode's DiscoverySource gate expecting it to
-// ever suppress anything additional; it can't, by construction.
+// isMapEligible enforces the owner-tag and IPv4 requirements on both map
+// routes. Owner attribution is independent of discovery source and does
+// not by itself make a node's addresses visible through GET /nodes.
 func isMapEligible(n storage.Node, addrs []storage.NodeAddress) bool {
 	if !collector.HasOwnerTag(n) {
 		return false
@@ -64,34 +45,21 @@ func firstIPv4Address(n storage.Node, addrs []storage.NodeAddress) (string, bool
 	return "", false
 }
 
-// handleNodesMap serves GET /nodes/map: every node matching
-// isMapEligible's owner-tagged+has_ipv4 predicate, with its known IPv4
-// address resolved to an approximate lat/lon via storage's geoip_cache
-// table (see internal/storage.Store.GetGeoIPCache and
-// internal/collector.RefreshGeoIP, which populates that cache on its own
-// independent background schedule -- see RefreshGeoIP's doc comment for
-// why: an HTTP GET must never block on a live outbound geoip lookup).
-//
-// A node in the target population with no geoip_cache entry yet (never
-// looked up, or the lookup itself failed -- see
-// storage.GeoIPEntry.LookupFailed) is simply OMITTED from the response
-// rather than blocking on a fresh lookup or returning a meaningless
-// (0, 0) coordinate -- the next RefreshGeoIP tick will pick it up.
-//
-// PRIVACY NOTE (see isMapEligible's doc comment for the full argument):
-// this endpoint returns the SAME already-consented addresses (as
-// lat/lon, never a raw IP string) that GET /nodes already exposes for
-// this exact population today -- this is not a new privacy exposure,
-// merely a different projection of already-public data. A future reader
-// must not mistake the addition of this endpoint for a new leak.
+// handleNodesMap serves GET /nodes/map. Restrict the node and address
+// reads to owner-tagged identities. As before, unresolved locations are
+// omitted and the HTTP path only reads the collector's GeoIP cache.
 func handleNodesMap(store storage.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		nodes, err := store.ListNodes(r.Context(), storage.NodeFilter{})
+		nodes, err := store.ListAttributedNodes(r.Context())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 
+		if len(nodes) == 0 {
+			writeJSON(w, http.StatusOK, []MapNode{})
+			return
+		}
 		nodeIDs := make([]uuid.UUID, len(nodes))
 		for i, n := range nodes {
 			nodeIDs[i] = n.ID
@@ -118,6 +86,10 @@ func handleNodesMap(store storage.Store) http.HandlerFunc {
 			ipSet[ip] = struct{}{}
 		}
 
+		if len(ipSet) == 0 {
+			writeJSON(w, http.StatusOK, []MapNode{})
+			return
+		}
 		ips := make([]string, 0, len(ipSet))
 		for ip := range ipSet {
 			ips = append(ips, ip)

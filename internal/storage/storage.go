@@ -134,9 +134,14 @@ type Store interface {
 	// NodeFilter's doc comment on each), ignoring filter.Limit/filter.Offset — it always
 	// reports the full matching population, for pagination metadata (e.g. "page N of M" /
 	// has-more-pages checks) alongside a paginated ListNodes call using the same filter, or
-	// for gauge-style counts (e.g. cmd/netmap's Prometheus poll-queue-backlog metrics) that
-	// need a count without fetching every matching row.
+	// for callers that only need a count without fetching every matching row.
 	CountNodes(ctx context.Context, filter NodeFilter) (int, error)
+
+	// Central read paths batch dashboard rows, map candidates and aggregates.
+	GetNodes(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]Node, error)
+	VisitNodeCapabilities(ctx context.Context, visit func(source DiscoverySource, confirmed bool, addresses []string)) error
+	CollectorCounts(ctx context.Context) (CollectorCounts, error)
+	ListAttributedNodes(ctx context.Context) ([]Node, error)
 
 	// ListDirectoryPage counts and pages the same directory snapshot.
 	// Directory attribution depends on a string owner, independent of pool ownership.
@@ -168,10 +173,8 @@ type Store interface {
 	// empty nodeIDs returns an empty map without querying at all. This
 	// exists specifically to let a caller classify many nodes against
 	// IsLikelyDead's "most recent 3, all failed" heuristic without
-	// issuing one GetNodeHistory call per node (e.g.
-	// cmd/netmap/metrics.go's poll-queue-backlog gauge refresh, which
-	// classifies the entire unconfirmed-with-history node population on
-	// every refresh tick).
+	// issuing one GetNodeHistory call per node. The dashboard uses this
+	// for the visible node-table rows.
 	GetNodeHistoryForNodes(ctx context.Context, nodeIDs []uuid.UUID, limit int) (map[uuid.UUID][]HealthCheck, error)
 
 	// GetRecentSuccessfulHealthChecks returns the most recent limit
@@ -196,21 +199,9 @@ type Store interface {
 	// probe of ANY kind happened to be for a node that's also polled over gRPC/P2P.
 	GetLatestHealthCheck(ctx context.Context, nodeID uuid.UUID, probeSource ProbeSource) (*HealthCheck, error)
 
-	// RecordPeerEdgeObservation records a single directed peer-topology
-	// edge observation. Unlike the old UpsertPeerEdge, this is a plain
-	// append-only INSERT — no ON CONFLICT, no dedup, no updating of an
-	// existing row. Every call creates a new peer_edge_observations row,
-	// so repeated discovery-walk observations of the same (from, to) pair
-	// accumulate as real history rather than overwriting a single
-	// last_seen timestamp.
-	//
-	// meta is an optional variadic parameter (at most one value is meaningful; a caller
-	// passes either zero or one) rather than a new required parameter, specifically so
-	// every pre-existing call site keeps compiling unchanged. Only
-	// internal/api/collector_report.go's applyCollectorReport ever passes a non-zero
-	// PeerEdgeReportMeta (see its own doc comment for the Fix 4 attribution / Fix 3
-	// idempotency rationale); every other caller (the local collector's own discovery
-	// walk) omits it entirely, recorded as NULL on both columns.
+	// RecordPeerEdgeObservation appends one directed observation. The
+	// optional legacy metadata is retained for existing callers. Satellite
+	// ingestion uses RecordReportedEdge with an event receipt.
 	RecordPeerEdgeObservation(ctx context.Context, fromNodeID, toNodeID uuid.UUID, meta ...PeerEdgeReportMeta) error
 
 	// PruneOldPeerEdgeObservations deletes peer_edge_observations rows with observed_at
@@ -1135,11 +1126,10 @@ func nodeFilterClauses(filter NodeFilter) (clauses []string, args []any) {
 		// above and keeps ListNodes as the single source of truth for
 		// every NodeFilter field, rather than splitting "owned" logic
 		// between a SQL confirmed-filter and a Go-side helper.
-		ownedPredicate := `COALESCE(tags @> '{"pool_owned": true}'::jsonb OR (jsonb_typeof(tags->'owner') = 'string' AND tags->>'owner' <> ''), false)`
 		if *filter.Owned {
-			clauses = append(clauses, ownedPredicate)
+			clauses = append(clauses, nodeOwnedPredicate)
 		} else {
-			clauses = append(clauses, "NOT "+ownedPredicate)
+			clauses = append(clauses, "NOT "+nodeOwnedPredicate)
 		}
 	}
 
@@ -1334,16 +1324,10 @@ func (s *pgStore) GetLatestHealthCheck(ctx context.Context, nodeID uuid.UUID, pr
 	return &checks[0], nil
 }
 
-// GetNodeHistoryForNodes is the batch form of GetNodeHistory. It
-// initializes an empty-slice map entry for every input nodeID up front
-// (so a node with zero health checks still gets an empty-slice entry,
-// never a missing key), then fills in rows from a single query: a
-// ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY ts DESC) window,
-// restricted to `node_id = ANY($1)`, capped to the first `limit` rows
-// per partition — the same "one query, not one per ID" shape as
-// ListNodeAddressesForNodes, generalized to a per-group LIMIT via a
-// window function rather than a plain WHERE clause. An empty nodeIDs
-// returns an empty map without querying at all.
+// GetNodeHistoryForNodes reads the latest checks in one round trip. The
+// lateral LIMIT lets the (node_id, ts DESC) index stop at the requested
+// number of rows for each distinct ID, even on long-lived nodes. A node
+// with no checks still gets an empty slice.
 func (s *pgStore) GetNodeHistoryForNodes(ctx context.Context, nodeIDs []uuid.UUID, limit int) (map[uuid.UUID][]HealthCheck, error) {
 	if limit <= 0 {
 		limit = 20
@@ -1358,15 +1342,16 @@ func (s *pgStore) GetNodeHistoryForNodes(ctx context.Context, nodeIDs []uuid.UUI
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+healthCheckSelectColumns+`
-		FROM (
-			SELECT `+healthCheckSelectColumns+`,
-				ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY ts DESC) AS rn
+		SELECT h.*
+		FROM (SELECT DISTINCT unnest($1::uuid[]) AS requested_id) ids
+		CROSS JOIN LATERAL (
+			SELECT `+healthCheckSelectColumns+`
 			FROM node_health
-			WHERE node_id = ANY($1)
-		) ranked
-		WHERE rn <= $2
-		ORDER BY node_id, ts DESC
+			WHERE node_id = ids.requested_id
+			ORDER BY ts DESC
+			LIMIT $2
+		) h
+		ORDER BY h.node_id, h.ts DESC
 	`, nodeIDs, limit)
 	if err != nil {
 		return nil, fmt.Errorf("storage: get node history for nodes: %w", err)
@@ -2489,3 +2474,6 @@ func (s *pgStore) RejectPendingWalletSubmission(ctx context.Context, id uuid.UUI
 	}
 	return nil
 }
+
+// Shared with the collector gauges. See NodeFilter.Owned.
+const nodeOwnedPredicate = `COALESCE(tags @> '{"pool_owned": true}'::jsonb OR (jsonb_typeof(tags->'owner') = 'string' AND tags->>'owner' <> ''), false)`

@@ -28,6 +28,22 @@ func (s *Store) UpsertConfirmedNodeByPubKey(ctx context.Context, publicKey []byt
 	return storage.Node{}, errNotSupported
 }
 
+func (s *Store) GetNodes(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]storage.Node, error) {
+	return nil, errNotSupported
+}
+
+func (s *Store) VisitNodeCapabilities(ctx context.Context, visit func(source storage.DiscoverySource, confirmed bool, addresses []string)) error {
+	return errNotSupported
+}
+
+func (s *Store) CollectorCounts(ctx context.Context) (storage.CollectorCounts, error) {
+	return storage.CollectorCounts{}, errNotSupported
+}
+
+func (s *Store) ListAttributedNodes(ctx context.Context) ([]storage.Node, error) {
+	return nil, errNotSupported
+}
+
 // ListDirectoryPage requires the central directory, which satellites do not replicate.
 func (s *Store) ListDirectoryPage(ctx context.Context, filter storage.DirectoryFilter) ([]storage.Node, int, error) {
 	return nil, 0, errNotSupported

@@ -356,11 +356,7 @@ func TestOnPollResultIncrementsMetric(t *testing.T) {
 	}
 }
 
-// TestRefreshPopulatesGauges exercises refresh end-to-end against a real test database,
-// seeding a mix of confirmed / active-unconfirmed / likely-dead / never-contacted nodes and
-// asserting each of the four resulting queue_backlog gauge values (queue="confirmed",
-// queue="unconfirmed_active", queue="unconfirmed_likely_dead", queue="never_contacted")
-// matches expectation exactly, plus dbUp and knownNodes.
+// TestRefreshPopulatesGauges exercises all five queues, dbUp and knownNodes.
 func TestRefreshPopulatesGauges(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
@@ -430,7 +426,7 @@ func TestRefreshPopulatesGauges(t *testing.T) {
 		t.Errorf("scrape output unexpectedly still contains the old queue=\"unconfirmed\" label value, got:\n%s", body)
 	}
 	// p2p known_nodes=4: owned:1, confirmed:1, activeUnconfirmed, and likelyDead are all
-	// seeded via DiscoverySourceP2P above -- FetchNodeCounts counts the WHOLE population by
+	// seeded via DiscoverySourceP2P above -- CollectorCounts counts the WHOLE population by
 	// discovery_source regardless of confirmed/unconfirmed/owned status.
 	if !strings.Contains(body, `netmap_mainnet_collector_known_nodes{discovery_source="p2p"} 4`) {
 		t.Errorf("scrape output missing p2p known_nodes=4, got:\n%s", body)
@@ -441,7 +437,7 @@ func TestRefreshPopulatesGauges(t *testing.T) {
 }
 
 // TestRefreshUnconfirmedQueueBacklogMatchesCollectorLikelyDeadHeuristic asserts
-// refreshUnconfirmedQueueBacklog's classification tracks storage.IsLikelyDead exactly, even
+// CollectorCounts' classification tracks storage.IsLikelyDead exactly, even
 // when a node's most recent 3 checks include a mix (never satisfies the heuristic) versus all
 // 4+ most-recent checks all failing including one older than the 3-check window (still
 // satisfies it, since only the most recent 3 matter) -- both edge cases collector.go's own
@@ -484,6 +480,50 @@ func TestRefreshUnconfirmedQueueBacklogMatchesCollectorLikelyDeadHeuristic(t *te
 	}
 	if !strings.Contains(body, `netmap_mainnet_collector_poll_queue_backlog{queue="unconfirmed_likely_dead"} 1`) {
 		t.Errorf("scrape output missing unconfirmed_likely_dead queue_backlog=1 (oldSuccessOnly), got:\n%s", body)
+	}
+}
+
+type countedMetricsStore struct {
+	metricsStore
+	reads int
+	err   error
+}
+
+func (s *countedMetricsStore) CollectorCounts(ctx context.Context) (storage.CollectorCounts, error) {
+	s.reads++
+	if s.err != nil {
+		return storage.CollectorCounts{}, s.err
+	}
+	return s.metricsStore.CollectorCounts(ctx)
+}
+
+func TestRefreshKeepsCompleteSampleOnAggregateError(t *testing.T) {
+	ctx := t.Context()
+	store := newTestStore(t)
+	if _, err := store.UpsertDiscoveredNode(ctx, "sample:1", storage.DiscoverySourceP2P, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m := mustTestNetmapMetrics(t)
+	s := &countedMetricsStore{metricsStore: store}
+	m.refresh(ctx, s)
+	if _, err := store.UpsertConfirmedNode(ctx, "sample:1", []byte{1}, storage.DiscoverySourceRegistry); err != nil {
+		t.Fatal(err)
+	}
+	s.err = errors.New("aggregate unavailable")
+	m.refresh(ctx, s)
+	body := scrapeNetmapMetrics(t, m)
+	if s.reads != 2 || !strings.Contains(body, "netmap_mainnet_collector_db_up 1") ||
+		!strings.Contains(body, `netmap_mainnet_collector_poll_queue_backlog{queue="never_contacted"} 1`) ||
+		!strings.Contains(body, `netmap_mainnet_collector_known_nodes{discovery_source="p2p"} 1`) {
+		t.Fatalf("failed aggregate lost previous sample or issued extra queries: reads=%d", s.reads)
+	}
+	s.err = nil
+	m.refresh(ctx, s)
+	body = scrapeNetmapMetrics(t, m)
+	if s.reads != 3 ||
+		!strings.Contains(body, `netmap_mainnet_collector_poll_queue_backlog{queue="confirmed_generic"} 1`) ||
+		!strings.Contains(body, `netmap_mainnet_collector_known_nodes{discovery_source="both"} 1`) {
+		t.Fatalf("successful refresh failed to replace the sample: reads=%d", s.reads)
 	}
 }
 

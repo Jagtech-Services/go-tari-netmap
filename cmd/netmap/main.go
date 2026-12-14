@@ -53,7 +53,7 @@ func main() {
 		"CRITICAL: bind to an INTERNAL-ONLY address, e.g. 192.168.40.x:PORT or 127.0.0.1:PORT -- NEVER the address Caddy proxies -addr from. "+
 		"This is a SEPARATE listener from -addr (which is proxied) -- if you set this at all, prefer a loopback-only address such as 127.0.0.1:9472; do NOT use a bare :PORT form (binds ALL interfaces).")
 	dashboardCacheTTL := flag.Duration("dashboard-cache-ttl", web.DefaultDashboardCountsCacheTTL, "TTL for GET /'s and GET /network's shared in-process whole-population node-counts cache (e.g. \"20s\"). "+
-		"Both of these public, unauthenticated, dashboard routes compute the exact same unfiltered whole-population ListNodes/ListNodeAddressesForNodes query on every request -- this bounds how often "+
+		"Both routes share the same whole-population counts. This bounds how often "+
 		"that query actually runs under repeated polling, at the cost of up to this much staleness. 0 disables caching entirely (every request recomputes).")
 	statsCacheTTL := flag.Duration("stats-cache-ttl", api.DefaultStatsCacheTTL, "TTL for GET /v1/stats' in-process response cache (e.g. \"20s\"). "+
 		"This is a public, unauthenticated, dashboard/monitoring-polled route whose underlying work is several DB aggregate queries -- this bounds how often "+
