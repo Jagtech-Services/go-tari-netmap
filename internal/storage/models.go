@@ -379,6 +379,12 @@ type HealthCheckInput struct {
 	// intentionally absent from public HealthCheck responses.
 	ReportedByCollector *string
 	ReportBatchID       *uuid.UUID
+
+	// ObservedAddress is the address this transport actually probed. Satellite
+	// delivery uses it when several addresses share one node ID. An empty value
+	// keeps the legacy node-ID lookup for callers without probe context. It is
+	// not a public response or a persisted column.
+	ObservedAddress string
 }
 
 // PeerEdgeReportMeta is RecordPeerEdgeObservation's optional per-call metadata parameter --
@@ -386,6 +392,12 @@ type HealthCheckInput struct {
 // rather than two new required parameters. Mirrors HealthCheckInput.ReportedByCollector/
 // ReportBatchID's roles exactly, just for peer_edge_observations instead of node_health.
 type PeerEdgeReportMeta struct {
+	// FromAddress and ToAddress capture the endpoints of this particular
+	// discovery observation for satellite delivery. Empty values keep the
+	// legacy node-ID lookup. PostgreSQL edge storage ignores these hints.
+	FromAddress string
+	ToAddress   string
+
 	// ReportedByCollector, if non-empty, records which trusted remote collector satellite
 	// reported this edge -- see HealthCheckInput.ReportedByCollector's doc comment (Fix 4).
 	ReportedByCollector string

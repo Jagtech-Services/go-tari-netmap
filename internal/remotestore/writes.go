@@ -169,8 +169,10 @@ func (s *Store) UpsertConfirmedNode(ctx context.Context, address string, publicK
 	return copyNode(tn.node), nil
 }
 
-// RecordHealthCheck snapshots the address and any known key for an ID this
-// store has returned. An unresolvable ID indicates a caller error.
+// RecordHealthCheck snapshots the address observed by the probe and the key
+// associated with its resolved node. The optional address is needed when
+// several addresses share one canonical node ID. An unresolvable ID indicates
+// a caller error.
 func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInput) error {
 	if in.ProbeSource == "" {
 		return errRemoteStore("probe_source is required")
@@ -188,6 +190,9 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 	target, ok := s.reportTargetLocked(in.NodeID)
 	if !ok {
 		return errRemoteStore("record health check: unknown node id %s (never resolved by this store instance)", in.NodeID)
+	}
+	if in.ObservedAddress != "" {
+		target.address = in.ObservedAddress
 	}
 
 	now := time.Now()
@@ -231,9 +236,12 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 }
 
 // RecordPeerEdgeObservation snapshots both endpoints for the next flush.
+// Optional observed addresses keep each endpoint distinct when same-key
+// aliases share a canonical node ID.
 //
 // The satellite generates its own event identity for each local observation.
-// Only the receiving API assigns collector attribution, so caller metadata is ignored.
+// It uses observed endpoint hints, while the receiving API alone assigns
+// collector attribution and report batch identity.
 func (s *Store) RecordPeerEdgeObservation(ctx context.Context, fromNodeID, toNodeID uuid.UUID, meta ...storage.PeerEdgeReportMeta) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -251,6 +259,14 @@ func (s *Store) RecordPeerEdgeObservation(ctx context.Context, fromNodeID, toNod
 	to, ok := s.reportTargetLocked(toNodeID)
 	if !ok {
 		return errRemoteStore("record peer edge: unknown to-node id %s (never resolved by this store instance)", toNodeID)
+	}
+	if len(meta) > 0 {
+		if meta[0].FromAddress != "" {
+			from.address = meta[0].FromAddress
+		}
+		if meta[0].ToAddress != "" {
+			to.address = meta[0].ToAddress
+		}
 	}
 
 	now := time.Now()

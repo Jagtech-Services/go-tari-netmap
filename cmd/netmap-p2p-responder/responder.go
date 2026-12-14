@@ -173,6 +173,7 @@ func (r *dbBackedResponder) onPeerIdentity(remoteAddr net.Addr, peerStaticKey []
 
 	if err := r.store.RecordHealthCheck(ctx, storage.HealthCheckInput{
 		NodeID:                node.ID,
+		ObservedAddress:       claimed[0],
 		Reachable:             true,
 		ProbeSource:           storage.ProbeSourceP2P,
 		Version:               version,
