@@ -51,6 +51,8 @@ func main() {
 }
 
 func run() error {
+	requireRetention := flag.Bool("require-timescale-retention", false,
+		"Require node_health to be a TimescaleDB hypertable with a scheduled 30-day retention policy after migrations.")
 	addr := flag.String("addr", ":8080", "HTTP listen address (dashboard + JSON API) -- this is normally PROXIED (e.g. by Caddy) to serve the public dashboard; /metrics and /healthz are deliberately NOT served here, see -metrics-addr.")
 	network := flag.String("network", "", "REQUIRED, no default: which deployed instance of this binary this is -- \"mainnet\" or \"testnet\". "+
 		"Both networks' deployments of this exact same binary get scraped into one shared Prometheus backend, so every metric name this binary exposes at /metrics is prefixed netmap_<network>_collector_.../netmap_<network>_api_... "+
@@ -96,11 +98,13 @@ func run() error {
 	}
 	defer store.Close()
 
-	// The base schema migration must succeed for the binary to start; the
-	// optional TimescaleDB hypertable step is allowed to fail (logged, not
-	// fatal) — see internal/storage/migrations for why.
 	if err := store.Migrate(ctx); err != nil {
 		return fmt.Errorf("failed to run migrations: %w", err)
+	}
+	if *requireRetention {
+		if err := store.VerifyHealthRetention(ctx); err != nil {
+			return fmt.Errorf("required TimescaleDB retention check failed: %w", err)
+		}
 	}
 
 	// Real go-tari-grpc-lib-backed client: talks to Tari base nodes over

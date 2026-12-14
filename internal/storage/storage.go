@@ -46,6 +46,10 @@ type Store interface {
 	// use of the Store.
 	Migrate(ctx context.Context) error
 
+	// VerifyHealthRetention checks the actual node_health hypertable and
+	// scheduled 30-day policy on deployments that require TimescaleDB.
+	VerifyHealthRetention(ctx context.Context) error
+
 	// UpsertDiscoveredNode records a node discovered by address alone (no
 	// confirmed pubkey yet — e.g. a peer-walk GetPeers hop, or a registry
 	// submission that hasn't been probed yet). If this address has never

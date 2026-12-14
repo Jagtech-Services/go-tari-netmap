@@ -28,6 +28,32 @@ const (
 	healthKeyMigration  = "0005_node_health_hypertable_pk_fix.sql"
 )
 
+// VerifyHealthRetention checks the table resolved by the application's
+// search path. Restored migration markers can outlive the actual policy.
+// Never create, reschedule or change a job as a side effect of this check.
+func (s *pgStore) VerifyHealthRetention(ctx context.Context) error {
+	var ok bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT coalesce(count(*) = 1 AND bool_and(
+		    j.scheduled AND (j.config->>'drop_after')::interval = interval '30 days'
+		), false)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN timescaledb_information.hypertables h
+		  ON h.hypertable_schema = n.nspname AND h.hypertable_name = c.relname
+		JOIN timescaledb_information.jobs j
+		  ON j.hypertable_schema = h.hypertable_schema AND j.hypertable_name = h.hypertable_name
+		WHERE c.oid = to_regclass('node_health') AND j.proc_name = 'policy_retention'
+	`).Scan(&ok)
+	if err != nil {
+		return fmt.Errorf("storage: inspect TimescaleDB node_health retention: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("storage: expected a node_health hypertable with one scheduled 30-day retention policy")
+	}
+	return nil
+}
+
 // Serialize the whole run, including creation of the version table, on one
 // session. Commit each file separately so locks on a busy table do not last
 // through unrelated migrations. Nothing here needs a second pool slot.

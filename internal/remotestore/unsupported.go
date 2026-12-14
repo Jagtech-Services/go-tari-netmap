@@ -32,6 +32,10 @@ func (s *Store) UpsertReportedNode(ctx context.Context, address string, publicKe
 	return storage.Node{}, errNotSupported
 }
 
+func (s *Store) VerifyHealthRetention(ctx context.Context) error {
+	return errNotSupported
+}
+
 func (s *Store) GetReportedNode(ctx context.Context, address string, publicKey []byte) (storage.Node, error) {
 	return storage.Node{}, errNotSupported
 }
