@@ -1169,7 +1169,8 @@ func (c *Collector) walkNodePeers(ctx context.Context, client NodeClient, transp
 			continue
 		}
 
-		if err := c.Storage.RecordPeerEdgeObservation(ctx, fromNode.ID, toNode.ID); err != nil {
+		if err := c.Storage.RecordPeerEdgeObservation(ctx, fromNode.ID, toNode.ID,
+			storage.PeerEdgeReportMeta{FromAddress: addr, ToAddress: peer.Address}); err != nil {
 			log.Printf("collector: [%s] record edge observation %s -> %s: %v", transportLabel, addr, peer.Address, err)
 		}
 
@@ -1648,9 +1649,10 @@ func pollOnceWithSource(ctx context.Context, client NodeClient, store storage.St
 			return false, true, nil
 		}
 		return false, false, store.RecordHealthCheck(ctx, storage.HealthCheckInput{
-			NodeID:      node.ID,
-			Reachable:   false,
-			ProbeSource: probeSource,
+			NodeID:          node.ID,
+			ObservedAddress: address,
+			Reachable:       false,
+			ProbeSource:     probeSource,
 		})
 	}
 
@@ -1666,6 +1668,7 @@ func pollOnceWithSource(ctx context.Context, client NodeClient, store storage.St
 
 	return true, false, store.RecordHealthCheck(ctx, storage.HealthCheckInput{
 		NodeID:                node.ID,
+		ObservedAddress:       address,
 		Reachable:             info.Reachable,
 		ProbeSource:           probeSource,
 		Height:                info.Height,
