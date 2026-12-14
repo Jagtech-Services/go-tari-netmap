@@ -64,9 +64,8 @@ func main() {
 		"(NOT set in /etc/netmap/env.testnet). When false: those routes are not registered on the mux at all (404), the dashboard page renders "+
 		"empty/disabled, and the poll loop never dials wallet_http_port for any node even if the column somehow already has a value (e.g. leftover "+
 		"from manual DB testing) -- see storage.Node.WalletHTTPPort's doc comment for the full hard safety rule this flag is one half of enforcing.")
-	directoryCacheTTL := flag.Duration("directory-cache-ttl", api.DefaultDirectoryCacheTTL, "TTL for GET /v1/directory's in-process, per-query-param-combination response cache (e.g. \"8s\"). "+
-		"This is a public, unauthenticated, third-party-directory-feed route explicitly expected to be polled routinely -- this bounds how often "+
-		"its underlying whole-population scan actually runs under repeated polling, at the cost of up to this much staleness. 0 disables caching entirely (every request recomputes).")
+	directoryCacheTTL := flag.Duration("directory-cache-ttl", api.DefaultDirectoryCacheTTL, "TTL for a page of GET /v1/directory. "+
+		"Pages share a bounded cache. A nonpositive TTL disables storage, while concurrent requests for the same page still share one query.")
 	extendedMapCacheTTL := flag.Duration("extended-map-cache-ttl", api.DefaultExtendedMapCacheTTL, "TTL for GET /nodes/map/extended's in-process, whole-response cache (e.g. \"20s\"). "+
 		"This is a public, unauthenticated, dashboard/monitoring-polled route with no query params to key a cache on -- this bounds how often "+
 		"its underlying whole-population scan actually runs under repeated polling, at the cost of up to this much staleness. 0 disables caching entirely (every request recomputes).")
