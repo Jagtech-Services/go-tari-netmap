@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"github.com/Jagtech-Services/go-tari-netmap/internal/networkprofile"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/remotestore"
 )
 
@@ -129,7 +130,11 @@ func TestNewActiveScannerWiresStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("remotestore.New: %v", err)
 	}
-	c := newActiveScanner(store, mustTestResponderMetrics(t))
+	profile, err := networkprofile.Parse("mainnet", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newActiveScanner(store, mustTestResponderMetrics(t), scannerConfigFromEnv(profile))
 	if c.Storage == nil {
 		t.Error("expected Storage to be wired")
 	}

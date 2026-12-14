@@ -1,7 +1,6 @@
 package main
 
 import (
-	"log"
 	"net"
 	"os"
 	"strconv"
@@ -9,8 +8,25 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-netmap/internal/collector"
+	"github.com/Jagtech-Services/go-tari-netmap/internal/networkprofile"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/storage"
 )
+
+type scannerConfig struct {
+	profile       networkprofile.Profile
+	grpcAddresses map[string]string
+	proxies       []string
+	seeds         []string
+}
+
+func scannerConfigFromEnv(profile networkprofile.Profile) scannerConfig {
+	return scannerConfig{
+		profile:       profile,
+		grpcAddresses: parseOwnedGRPCAddresses(os.Getenv("NETMAP_OWNED_GRPC_ADDRESSES")),
+		proxies:       parseSocksProxyAddrs(os.Getenv("NETMAP_SOCKS_PROXY_ADDRS"), os.Getenv("NETMAP_SOCKS_PROXY_ADDR")),
+		seeds:         parseSeedNodes(os.Getenv("NETMAP_SEED_NODES")),
+	}
+}
 
 // newActiveScanner builds the internal/collector.Collector this binary runs for its
 // active-scanner role, wired against store (a remote-collector satellite's
@@ -23,30 +39,12 @@ import (
 // I17/I28) is wired here, mirroring cmd/netmap/main.go's identical `c.OnPollResult =
 // metrics.onPollResult` -- before this fix, this binary's active-scanner role emitted zero
 // metrics of its own, unlike cmd/netmap's Collector.
-//
-// Every env var below is named identically to cmd/netmap/main.go's own equivalent, so a single
-// shared deployment config convention applies across both binaries -- see each var's own
-// comment in cmd/netmap/main.go for the full rationale behind each; this function only
-// reproduces the wiring, not the reasoning already documented there.
-func newActiveScanner(store storage.Store, metrics *responderMetrics) *collector.Collector {
-	ownedGRPCAddresses := parseOwnedGRPCAddresses(os.Getenv("NETMAP_OWNED_GRPC_ADDRESSES"))
-	grpcClient := collector.NewGRPCClientWithAddressMap(ownedGRPCAddresses)
-
-	socksProxyAddrs := parseSocksProxyAddrs(os.Getenv("NETMAP_SOCKS_PROXY_ADDRS"), os.Getenv("NETMAP_SOCKS_PROXY_ADDR"))
-
-	var networkByte byte
-	if v := os.Getenv("NETMAP_NETWORK_BYTE"); v != "" {
-		n, err := strconv.ParseUint(v, 10, 8)
-		if err != nil {
-			log.Printf("netmap-p2p-responder: invalid NETMAP_NETWORK_BYTE %q, ignoring (defaulting to MainNet): %v", v, err)
-		} else {
-			networkByte = byte(n)
-		}
-	}
-	p2pClient := collector.NewP2PClientWithShardedProxies(socksProxyAddrs, networkByte)
+func newActiveScanner(store storage.Store, metrics *responderMetrics, cfg scannerConfig) *collector.Collector {
+	grpcClient := collector.NewGRPCClientWithAddressMap(cfg.grpcAddresses)
+	p2pClient := collector.NewP2PClientWithShardedProxies(cfg.proxies, cfg.profile.P2PByte)
 
 	c := collector.New(collector.Config{
-		SeedNodes:  parseSeedNodes(os.Getenv("NETMAP_SEED_NODES")),
+		SeedNodes:  cfg.seeds,
 		DialJitter: 500 * time.Millisecond,
 	})
 	c.Storage = store
@@ -74,29 +72,8 @@ func parseSeedNodes(raw string) []string {
 	return seeds
 }
 
-// parseOwnedGRPCAddresses parses NETMAP_OWNED_GRPC_ADDRESSES's raw value, identical to
-// cmd/netmap/main.go's own helper of the same name -- see that function's doc comment for the
-// full "p2pAddress=grpcAddress" format rationale.
 func parseOwnedGRPCAddresses(raw string) map[string]string {
-	if raw == "" {
-		return nil
-	}
-	out := make(map[string]string)
-	for _, pair := range strings.Split(raw, ",") {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-		p2pAddr, grpcAddr, ok := strings.Cut(pair, "=")
-		p2pAddr = strings.TrimSpace(p2pAddr)
-		grpcAddr = strings.TrimSpace(grpcAddr)
-		if !ok || p2pAddr == "" || grpcAddr == "" {
-			log.Printf("netmap-p2p-responder: skipping malformed NETMAP_OWNED_GRPC_ADDRESSES entry %q (want \"p2pAddress=grpcAddress\")", pair)
-			continue
-		}
-		out[p2pAddr] = grpcAddr
-	}
-	return out
+	return networkprofile.OwnedGRPCAddresses(raw)
 }
 
 // parseSocksProxyAddrs implements NETMAP_SOCKS_PROXY_ADDRS' plural-preferred/

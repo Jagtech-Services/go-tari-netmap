@@ -68,9 +68,8 @@
 // This exact same binary is deployed unchanged to both a mainnet host and a testnet host, and
 // both get scraped into a single shared Prometheus backend -- so every metric this binary
 // exposes must be prefixed by which network produced it (see metrics.go's doc comment). The
-// required -network flag (values: mainnet|testnet, no default) drives that prefix; this binary
-// fails fast at startup if it's unset or an unrecognized value, mirroring the existing
-// -public-tcp-addr/-onion3-addr fail-fast pattern above:
+// required -network flag selects that prefix and both P2P directions.
+// Invalid or conflicting settings fail before the identity file is opened.
 //
 //	-network mainnet   e.g. on CT129
 //	-network testnet    e.g. on CT132
@@ -95,6 +94,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-lib/v3/p2p"
 	pb "github.com/Jagtech-Services/go-tari-lib/v3/p2p/proto"
 
+	"github.com/Jagtech-Services/go-tari-netmap/internal/networkprofile"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/remotestore"
 )
 
@@ -113,9 +113,8 @@ func run() error {
 		metricsAddr   = flag.String("metrics-addr", "", "address to serve Prometheus /metrics + /healthz on (default empty = disabled, opt-in like -public-tcp-addr/-onion3-addr). "+
 			"CRITICAL: bind to an INTERNAL-ONLY address, e.g. 192.168.40.x:PORT or 127.0.0.1:PORT -- NEVER the public IP this binary also advertises via -public-tcp-addr. "+
 			"If you set this at all, prefer a loopback-only address such as 127.0.0.1:9471; do NOT use a bare :PORT form (binds ALL interfaces, including the public one).")
-		network = flag.String("network", "", "REQUIRED, no default: which Tari network this deployment monitors -- \"mainnet\" or \"testnet\". "+
-			"Both networks' deployments of this exact same binary get scraped into one shared Prometheus backend, so every metric name this binary exposes is prefixed netmap_<network>_p2p_responder_... "+
-			"(e.g. netmap_mainnet_p2p_responder_connections_accepted_total on the mainnet deployment). Fails fast at startup if unset or not exactly one of these two values.")
+		network = flag.String("network", "", "Required Tari network for inbound and outbound P2P: mainnet or testnet (Esmeralda). "+
+			"Also selects the Prometheus prefix. NETMAP_NETWORK_BYTE is optional and must agree.")
 
 		// Remote-collector mode: this binary always talks to the central system over HTTP
 		// (internal/remotestore), never a direct Postgres connection -- see this binary's
@@ -141,7 +140,14 @@ func run() error {
 	// report -- must match an entry in the central system's own NETMAP_COLLECTOR_KEYS.
 	collectorAPIKey := os.Getenv("NETMAP_COLLECTOR_API_KEY")
 
-	metrics, err := newResponderMetrics(*network)
+	// Validate the scanner and inbound network before creating the identity
+	// file, accepting peers or starting any satellite requests.
+	profile, err := networkprofile.Parse(*network, os.Getenv("NETMAP_NETWORK_BYTE"), false)
+	if err != nil {
+		return err
+	}
+	scanner := scannerConfigFromEnv(profile)
+	metrics, err := newResponderMetrics(profile.Name)
 	if err != nil {
 		return err
 	}
@@ -206,7 +212,7 @@ func run() error {
 	// binary runs, wired against the exact same remote store above -- mirroring
 	// cmd/netmap/main.go's own collector wiring, minus anything Postgres-specific (there is
 	// none left to remove beyond storage.New/store.Migrate, already absent above).
-	activeScanner := newActiveScanner(store, metrics)
+	activeScanner := newActiveScanner(store, metrics, scanner)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -293,7 +299,7 @@ func run() error {
 		Logf:           log.Printf,
 	}
 
-	err = p2p.Serve(ctx, listener, cfg)
+	err = p2p.Serve(ctx, profile.Listener(listener), cfg)
 	if err != nil && !errors.Is(err, net.ErrClosed) {
 		return fmt.Errorf("serving: %w", err)
 	}
