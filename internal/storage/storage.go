@@ -808,7 +808,9 @@ func (s *pgStore) ListNodes(ctx context.Context, filter NodeFilter) ([]Node, err
 		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
 
-	query += " ORDER BY address"
+	// Several confirmed identities may share one address. Use the same
+	// stable tie-breaker as the directory to keep offset pages disjoint.
+	query += " ORDER BY address, id"
 
 	// Limit/Offset are strictly opt-in (see NodeFilter's doc comment): a
 	// zero Limit never truncates the result set, since internal callers
