@@ -1539,21 +1539,30 @@ type PollResultFunc func(probeSource storage.ProbeSource, success bool)
 // ever meaningful for the small, explicitly opted-in subset of nodes with that field set --
 // see storage.Node.WalletHTTPPort's doc comment for the hard safety rule behind that.
 func PollOnce(ctx context.Context, grpcClient, p2pClient, walletHTTPClient NodeClient, store storage.Store, node storage.Node, onResult ...PollResultFunc) error {
+	_, err := PollOnceResolved(ctx, grpcClient, p2pClient, walletHTTPClient, store, node, onResult...)
+	return err
+}
+
+// PollOnceResolved also returns the surviving identity. A successful
+// confirmation can retire the requested placeholder. Subsequent probes
+// keep dialing the requested endpoint but record under the surviving ID.
+func PollOnceResolved(ctx context.Context, grpcClient, p2pClient, walletHTTPClient NodeClient, store storage.Store, node storage.Node, onResult ...PollResultFunc) (uuid.UUID, error) {
 	var observe PollResultFunc
 	if len(onResult) > 0 {
 		observe = onResult[0]
 	}
 
 	var errs []error
+	address := node.Address
 
 	if grpcClient != nil {
-		if err := pollTransportOnce(ctx, grpcClient, store, node, storage.ProbeSourceGRPC, observe); err != nil {
-			errs = append(errs, fmt.Errorf("grpc probe %s: %w", node.Address, err))
+		if err := pollTransportOnce(ctx, grpcClient, store, &node, address, storage.ProbeSourceGRPC, observe); err != nil {
+			errs = append(errs, fmt.Errorf("grpc probe %s: %w", address, err))
 		}
 	}
 	if p2pClient != nil {
-		if err := pollTransportOnce(ctx, p2pClient, store, node, storage.ProbeSourceP2P, observe); err != nil {
-			errs = append(errs, fmt.Errorf("p2p probe %s: %w", node.Address, err))
+		if err := pollTransportOnce(ctx, p2pClient, store, &node, address, storage.ProbeSourceP2P, observe); err != nil {
+			errs = append(errs, fmt.Errorf("p2p probe %s: %w", address, err))
 		}
 	}
 	if walletHTTPClient != nil {
@@ -1562,7 +1571,7 @@ func PollOnce(ctx context.Context, grpcClient, p2pClient, walletHTTPClient NodeC
 		}
 	}
 
-	return errors.Join(errs...)
+	return node.ID, errors.Join(errs...)
 }
 
 // pollTransportOnce performs a single health check of node via client, tagged with probeSource,
@@ -1578,8 +1587,8 @@ func PollOnce(ctx context.Context, grpcClient, p2pClient, walletHTTPClient NodeC
 // Collector.poll()'s two independent GRPC/P2P concurrency dispatchers (see poll's doc comment) —
 // factoring this out gives both callers byte-for-byte identical per-transport recording/
 // observing semantics, with only the surrounding concurrency/dispatch differing between them.
-func pollTransportOnce(ctx context.Context, client NodeClient, store storage.Store, node storage.Node, probeSource storage.ProbeSource, observe PollResultFunc) error {
-	success, skip, err := pollOnceWithSource(ctx, client, store, node, probeSource)
+func pollTransportOnce(ctx context.Context, client NodeClient, store storage.Store, node *storage.Node, address string, probeSource storage.ProbeSource, observe PollResultFunc) error {
+	success, skip, err := pollOnceWithSource(ctx, client, store, node, address, probeSource)
 	if skip {
 		return err
 	}
@@ -1624,11 +1633,11 @@ func pollTransportOnce(ctx context.Context, client NodeClient, store storage.Sto
 // GetInfo implementations, is always true whenever GetInfo itself returns a nil error — there
 // is no real-world case where GetInfo succeeds with Reachable: false today, but this return
 // value tracks the GetInfo err itself rather than assuming that equivalence holds forever).
-func pollOnceWithSource(ctx context.Context, client NodeClient, store storage.Store, node storage.Node, probeSource storage.ProbeSource) (success bool, skip bool, err error) {
+func pollOnceWithSource(ctx context.Context, client NodeClient, store storage.Store, node *storage.Node, address string, probeSource storage.ProbeSource) (success bool, skip bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, true, err
 	}
-	info, err := client.GetInfo(ctx, node.Address)
+	info, err := client.GetInfo(ctx, address)
 	if ctx.Err() != nil {
 		return false, true, ctx.Err()
 	}
@@ -1646,18 +1655,18 @@ func pollOnceWithSource(ctx context.Context, client NodeClient, store storage.St
 		})
 	}
 
-	nodeID := node.ID
 	if len(info.PublicKey) > 0 {
-		confirmed, err := store.UpsertConfirmedNode(ctx, node.Address, info.PublicKey, storage.DiscoverySourceP2P)
+		confirmed, err := store.UpsertConfirmedNode(ctx, address, info.PublicKey, storage.DiscoverySourceP2P)
 		if err != nil {
-			log.Printf("collector: upsert confirmed node %s: %v", node.Address, err)
-		} else {
-			nodeID = confirmed.ID
+			// A successful transport cannot establish which identity owns
+			// this result when confirmation failed. Do not publish it.
+			return true, false, fmt.Errorf("confirm node %s: %w", address, err)
 		}
+		*node = confirmed
 	}
 
 	return true, false, store.RecordHealthCheck(ctx, storage.HealthCheckInput{
-		NodeID:                nodeID,
+		NodeID:                node.ID,
 		Reachable:             info.Reachable,
 		ProbeSource:           probeSource,
 		Height:                info.Height,

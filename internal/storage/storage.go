@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"strings"
 	"time"
@@ -537,12 +536,14 @@ func getNodeByID(ctx context.Context, q rowQuerier, id uuid.UUID) (Node, error) 
 }
 
 // ensureNodeAddress upserts a node_addresses row for (nodeID, address),
-// bumping last_seen if the row already exists.
+// bumping last_seen if the row already exists. Use the statement time
+// after taking the identity locks. Transaction time can predate a writer
+// that committed while we were waiting for that same address.
 func ensureNodeAddress(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, address string) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO node_addresses (node_id, address, first_seen, last_seen)
-		VALUES ($1, $2, now(), now())
-		ON CONFLICT (node_id, address) DO UPDATE SET last_seen = now()
+		VALUES ($1, $2, statement_timestamp(), statement_timestamp())
+		ON CONFLICT (node_id, address) DO UPDATE SET last_seen = GREATEST(node_addresses.last_seen, statement_timestamp())
 	`, nodeID, address)
 	if err != nil {
 		return fmt.Errorf("storage: upsert node_addresses: %w", err)
@@ -557,7 +558,7 @@ func bumpNodeSeen(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, discoverySou
 	_, err := tx.Exec(ctx, `
 		UPDATE nodes SET
 			discovery_source = CASE WHEN discovery_source = $1 THEN discovery_source ELSE 'both' END,
-			last_seen = now()
+			last_seen = GREATEST(last_seen, statement_timestamp())
 		WHERE id = $2
 	`, string(discoverySource), nodeID)
 	if err != nil {
@@ -566,39 +567,8 @@ func bumpNodeSeen(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, discoverySou
 	return nil
 }
 
-// insertConfirmedNode inserts a brand-new node row with a confirmed
-// public_key set from the start, plus its node_addresses row, and returns
-// the new node's id. Used by UpsertConfirmedNode's case (a) (brand new
-// pubkey + brand new address) and its mirror image under the
-// address-claimed-by-a-different-node inconsistency handling.
-func insertConfirmedNode(ctx context.Context, tx pgx.Tx, address string, publicKey []byte, discoverySource DiscoverySource) (uuid.UUID, error) {
-	var id uuid.UUID
-	err := tx.QueryRow(ctx, `
-		INSERT INTO nodes (address, public_key, discovery_source, tags, label, first_seen, last_seen)
-		VALUES ($1, $2, $3, '{}'::jsonb, NULL, now(), now())
-		RETURNING id
-	`, address, publicKey, string(discoverySource)).Scan(&id)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("storage: insert confirmed node: %w", err)
-	}
-	if err := ensureNodeAddress(ctx, tx, id, address); err != nil {
-		return uuid.Nil, err
-	}
-	return id, nil
-}
-
-// mergeNodeInto retires placeholderID into confirmedID: every
-// node_addresses/peer_edge_observations/node_health/pending_submissions.promoted_node_id/
-// pending_wallet_submissions.promoted_node_id row referencing placeholderID is repointed at
-// confirmedID (deleting any
-// node_addresses row that would otherwise collide with confirmedID's own
-// UNIQUE(node_id, address) constraint, and any peer_edge_observations row
-// that would otherwise collide with confirmedID's own
-// idx_peer_edge_observations_report_batch_id partial unique index — see
-// 0012_report_batch_idempotency.sql — on (from_node_id, to_node_id,
-// report_batch_id)), placeholderID's nodes row is deleted, and
-// confirmedID's last_seen is bumped. Called from within an existing
-// transaction (tx) — the caller is responsible for Commit/Rollback.
+// mergeNodeInto repoints the placeholder's dependent rows and removes it.
+// Both identities are already locked by confirmNode.
 func mergeNodeInto(ctx context.Context, tx pgx.Tx, placeholderID, confirmedID uuid.UUID) error {
 	// Drop any of the placeholder's node_addresses rows that would
 	// collide with an address confirmedID already has, before
@@ -614,52 +584,33 @@ func mergeNodeInto(ctx context.Context, tx pgx.Tx, placeholderID, confirmedID uu
 	if _, err := tx.Exec(ctx, `UPDATE node_addresses SET node_id = $2 WHERE node_id = $1`, placeholderID, confirmedID); err != nil {
 		return fmt.Errorf("storage: merge: repoint node_addresses: %w", err)
 	}
-	// Drop any of the placeholder's peer_edge_observations rows (as the
-	// from_node_id side) that would collide with a row confirmedID
-	// already has for the same (to_node_id, report_batch_id) —
-	// mirroring the node_addresses dedupe above. This only ever
-	// discards a genuine duplicate of the batch-idempotency unique
-	// index (report_batch_id IS NOT NULL); rows with report_batch_id ==
-	// NULL never collide (the index is partial), so distinct historical
-	// observations without a batch id are never dropped. The dropped
-	// row carries no information the surviving row doesn't already
-	// have — same directed edge, same report batch.
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM peer_edge_observations peo
-		WHERE peo.from_node_id = $1
-		  AND peo.report_batch_id IS NOT NULL
-		  AND EXISTS (
-		      SELECT 1 FROM peer_edge_observations peo2
-		      WHERE peo2.from_node_id = $2
-		        AND peo2.to_node_id = peo.to_node_id
-		        AND peo2.report_batch_id = peo.report_batch_id
-		  )
-	`, placeholderID, confirmedID); err != nil {
-		return fmt.Errorf("storage: merge: dedupe peer_edge_observations.from_node_id: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `UPDATE peer_edge_observations SET from_node_id = $2 WHERE from_node_id = $1`, placeholderID, confirmedID); err != nil {
-		return fmt.Errorf("storage: merge: repoint peer_edge_observations.from_node_id: %w", err)
-	}
-	// Same dedupe, mirrored for the to_node_id side (this is the
-	// direction that hit SQLSTATE 23505 in production — see
-	// mergenode-idempotency-bug-brief.md). Runs after the from_node_id
-	// repoint above, so it correctly sees any rows that step already
-	// repointed onto confirmedID.
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM peer_edge_observations peo
-		WHERE peo.to_node_id = $1
-		  AND peo.report_batch_id IS NOT NULL
-		  AND EXISTS (
-		      SELECT 1 FROM peer_edge_observations peo2
-		      WHERE peo2.to_node_id = $2
-		        AND peo2.from_node_id = peo.from_node_id
-		        AND peo2.report_batch_id = peo.report_batch_id
-		  )
-	`, placeholderID, confirmedID); err != nil {
-		return fmt.Errorf("storage: merge: dedupe peer_edge_observations.to_node_id: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `UPDATE peer_edge_observations SET to_node_id = $2 WHERE to_node_id = $1`, placeholderID, confirmedID); err != nil {
-		return fmt.Errorf("storage: merge: repoint peer_edge_observations.to_node_id: %w", err)
+	// Move one endpoint at a time, including edges that become self-edges.
+	// A named collector can have distinct observations of both aliases in
+	// one batch. Re-key the moving row on a legacy index collision. Its
+	// receipt remains valid because it is independent of endpoint IDs.
+	// Anonymous legacy batch keys keep the previous deduplication rule.
+	for _, cols := range [][2]string{{"from_node_id", "to_node_id"}, {"to_node_id", "from_node_id"}} {
+		query := fmt.Sprintf(`
+            WITH collisions AS (
+                SELECT m.id,m.reported_by_collector
+                FROM peer_edge_observations m
+                WHERE m.%[1]s=$1 AND m.report_batch_id IS NOT NULL AND EXISTS (
+                    SELECT FROM peer_edge_observations c WHERE c.%[1]s=$2
+                    AND c.%[2]s=m.%[2]s AND c.report_batch_id=m.report_batch_id
+                )
+            ), retained AS (
+                UPDATE peer_edge_observations e SET report_batch_id=e.id
+                FROM collisions c WHERE c.id=e.id AND c.reported_by_collector IS NOT NULL
+            )
+            DELETE FROM peer_edge_observations e USING collisions c
+            WHERE c.id=e.id AND c.reported_by_collector IS NULL`, cols[0], cols[1])
+		if _, err := tx.Exec(ctx, query, placeholderID, confirmedID); err != nil {
+			return fmt.Errorf("storage: merge edge batch keys: %w", err)
+		}
+		move := fmt.Sprintf("UPDATE peer_edge_observations SET %[1]s=$2 WHERE %[1]s=$1", cols[0])
+		if _, err := tx.Exec(ctx, move, placeholderID, confirmedID); err != nil {
+			return fmt.Errorf("storage: merge edge endpoints: %w", err)
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE node_health SET node_id = $2 WHERE node_id = $1`, placeholderID, confirmedID); err != nil {
 		return fmt.Errorf("storage: merge: repoint node_health: %w", err)
@@ -679,321 +630,7 @@ func mergeNodeInto(ctx context.Context, tx pgx.Tx, placeholderID, confirmedID uu
 	if _, err := tx.Exec(ctx, `DELETE FROM nodes WHERE id = $1`, placeholderID); err != nil {
 		return fmt.Errorf("storage: merge: delete placeholder node: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE nodes SET last_seen = now() WHERE id = $1`, confirmedID); err != nil {
-		return fmt.Errorf("storage: merge: bump confirmed last_seen: %w", err)
-	}
 	return nil
-}
-
-func (s *pgStore) UpsertDiscoveredNode(ctx context.Context, address string, discoverySource DiscoverySource, tags map[string]any, label *string) (Node, error) {
-	if address == "" {
-		return Node{}, fmt.Errorf("storage: address is required")
-	}
-	if discoverySource == "" {
-		return Node{}, fmt.Errorf("storage: discovery_source is required")
-	}
-	if tags == nil {
-		tags = map[string]any{}
-	}
-	tagsJSON, err := json.Marshal(tags)
-	if err != nil {
-		return Node{}, fmt.Errorf("storage: marshal tags: %w", err)
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Node{}, fmt.Errorf("storage: begin tx: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op once committed
-
-	var nodeID uuid.UUID
-	found := true
-	if err := tx.QueryRow(ctx, `SELECT node_id FROM node_addresses WHERE address = $1`, address).Scan(&nodeID); err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return Node{}, fmt.Errorf("storage: lookup node by address: %w", err)
-		}
-		// Fall back to nodes.address for addresses that predate
-		// node_addresses being consistently maintained (e.g. rows only
-		// touched by 0006_pubkey_identity.sql's one-time backfill).
-		if err := tx.QueryRow(ctx, `SELECT id FROM nodes WHERE address = $1 LIMIT 1`, address).Scan(&nodeID); err != nil {
-			if !errors.Is(err, pgx.ErrNoRows) {
-				return Node{}, fmt.Errorf("storage: lookup node by address: %w", err)
-			}
-			found = false
-		}
-	}
-
-	if !found {
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO nodes (address, discovery_source, tags, label, first_seen, last_seen)
-			VALUES ($1, $2, $3, $4, now(), now())
-			RETURNING id
-		`, address, string(discoverySource), tagsJSON, label).Scan(&nodeID); err != nil {
-			return Node{}, fmt.Errorf("storage: insert discovered node: %w", err)
-		}
-	} else {
-		if _, err := tx.Exec(ctx, `
-			UPDATE nodes SET
-				discovery_source = CASE WHEN discovery_source = $1 THEN discovery_source ELSE 'both' END,
-				tags = tags || $2,
-				label = COALESCE($3, label),
-				last_seen = now()
-			WHERE id = $4
-		`, string(discoverySource), tagsJSON, label, nodeID); err != nil {
-			return Node{}, fmt.Errorf("storage: update discovered node: %w", err)
-		}
-	}
-
-	if err := ensureNodeAddress(ctx, tx, nodeID, address); err != nil {
-		return Node{}, err
-	}
-
-	n, err := getNodeByID(ctx, tx, nodeID)
-	if err != nil {
-		return Node{}, fmt.Errorf("storage: get upserted node: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return Node{}, fmt.Errorf("storage: commit: %w", err)
-	}
-	return n, nil
-}
-
-// UpsertConfirmedNode records a node we've successfully, directly probed
-// and confirmed the real pubkey of, reached at address. Four cases,
-// determined by whether a row already exists with public_key = publicKey
-// ("foundByPubkey") and/or whether address is already associated with some
-// node ("foundByAddr", via node_addresses or, as a fallback, nodes.address
-// directly):
-//
-//   - (a) !foundByPubkey && !foundByAddr: brand new pubkey and brand new
-//     address — create a new confirmed node row plus its node_addresses
-//     row.
-//   - (b) foundByPubkey && (!foundByAddr || same node both ways): known
-//     pubkey; address is either new to it or already tied to it — ensure
-//     the node_addresses row exists and bump last_seen. The node's id
-//     never changes.
-//   - (c) !foundByPubkey && foundByAddr, and address's node is a
-//     placeholder (public_key IS NULL): promote that row in place —
-//     UPDATE nodes SET public_key = ... WHERE id = placeholder.id — so
-//     the placeholder's id (and all history recorded against it) is
-//     preserved.
-//   - (d) foundByPubkey && foundByAddr && the two resolve to different
-//     node ids, and address's node is a placeholder: MERGE. The
-//     placeholder is retired into the already-confirmed node (see
-//     mergeNodeInto) — its node_addresses/peer_edge_observations/
-//     node_health rows are repointed at the confirmed node's id and the
-//     placeholder's nodes row is deleted. The surviving id is the
-//     already-confirmed node's id.
-//
-// Two further, non-nominal branches handle a real-network inconsistency
-// (the same address reported by two different already-confirmed pubkeys —
-// e.g. two nodes behind the same NAT/relay at different times) without
-// corrupting either existing node: the new pubkey/address pairing is
-// attached to (or creates) the node for publicKey, and the other node is
-// left untouched. See the case analysis inline below for exactly which
-// branch that falls into.
-//
-// The entire operation runs inside a single transaction so a failure
-// partway through the merge case cannot leave a half-repointed state.
-func (s *pgStore) UpsertConfirmedNode(ctx context.Context, address string, publicKey []byte, discoverySource DiscoverySource) (Node, error) {
-	if address == "" {
-		return Node{}, fmt.Errorf("storage: address is required")
-	}
-	if len(publicKey) == 0 {
-		return Node{}, fmt.Errorf("storage: public_key is required")
-	}
-	if discoverySource == "" {
-		return Node{}, fmt.Errorf("storage: discovery_source is required")
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Node{}, fmt.Errorf("storage: begin tx: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op once committed
-
-	var byPubkeyID uuid.UUID
-	foundByPubkey := true
-	if err := tx.QueryRow(ctx, `SELECT id FROM nodes WHERE public_key = $1`, publicKey).Scan(&byPubkeyID); err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return Node{}, fmt.Errorf("storage: lookup node by pubkey: %w", err)
-		}
-		foundByPubkey = false
-	}
-
-	var addrNodeID uuid.UUID
-	var addrPubKey []byte
-	foundByAddr := true
-	if err := tx.QueryRow(ctx, `
-		SELECT n.id, n.public_key FROM node_addresses na
-		JOIN nodes n ON n.id = na.node_id
-		WHERE na.address = $1
-		LIMIT 1
-	`, address).Scan(&addrNodeID, &addrPubKey); err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return Node{}, fmt.Errorf("storage: lookup node by address: %w", err)
-		}
-		// Fall back to nodes.address, same reasoning as
-		// UpsertDiscoveredNode's fallback.
-		if err := tx.QueryRow(ctx, `SELECT id, public_key FROM nodes WHERE address = $1 LIMIT 1`, address).Scan(&addrNodeID, &addrPubKey); err != nil {
-			if !errors.Is(err, pgx.ErrNoRows) {
-				return Node{}, fmt.Errorf("storage: lookup node by address: %w", err)
-			}
-			foundByAddr = false
-		}
-	}
-
-	var nodeID uuid.UUID
-
-	switch {
-	case foundByPubkey && (!foundByAddr || addrNodeID == byPubkeyID):
-		// (b): known pubkey; address is new to it, or already tied to
-		// it. Node id never changes.
-		nodeID = byPubkeyID
-		if err := ensureNodeAddress(ctx, tx, nodeID, address); err != nil {
-			return Node{}, err
-		}
-		if err := bumpNodeSeen(ctx, tx, nodeID, discoverySource); err != nil {
-			return Node{}, err
-		}
-
-	case foundByPubkey && foundByAddr:
-		// addrNodeID != byPubkeyID here (the same-id case is handled
-		// above).
-		if addrPubKey == nil {
-			// (d): address's placeholder must be merged into the
-			// already-confirmed node.
-			if err := mergeNodeInto(ctx, tx, addrNodeID, byPubkeyID); err != nil {
-				return Node{}, err
-			}
-			nodeID = byPubkeyID
-		} else {
-			// addrPubKey is necessarily != publicKey: the partial
-			// unique index on nodes.public_key guarantees no two rows
-			// share a non-null pubkey, and we already know
-			// addrNodeID != byPubkeyID. This means address is claimed
-			// by two different already-confirmed nodes — a real-network
-			// inconsistency (e.g. a shared NAT/relay/onion address seen
-			// from two distinct nodes at different times), not a bug in
-			// this code. Attach it to the publicKey node instead of
-			// touching the other, already-confirmed node.
-			log.Printf("storage: address %s already belongs to a different confirmed node (pubkey %x); attaching it to pubkey %x instead", address, addrPubKey, publicKey)
-			nodeID = byPubkeyID
-			if err := ensureNodeAddress(ctx, tx, nodeID, address); err != nil {
-				return Node{}, err
-			}
-			if err := bumpNodeSeen(ctx, tx, nodeID, discoverySource); err != nil {
-				return Node{}, err
-			}
-		}
-
-	case foundByAddr:
-		// !foundByPubkey here.
-		if addrPubKey == nil {
-			// (c): promote the placeholder in place, preserving its id
-			// (and thus all history already recorded against it).
-			if _, err := tx.Exec(ctx, `
-				UPDATE nodes SET
-					public_key = $1,
-					discovery_source = CASE WHEN discovery_source = $2 THEN discovery_source ELSE 'both' END,
-					last_seen = now()
-				WHERE id = $3
-			`, publicKey, string(discoverySource), addrNodeID); err != nil {
-				return Node{}, fmt.Errorf("storage: promote placeholder node: %w", err)
-			}
-			nodeID = addrNodeID
-			if err := ensureNodeAddress(ctx, tx, nodeID, address); err != nil {
-				return Node{}, err
-			}
-		} else {
-			// addrPubKey is necessarily != publicKey (no row has
-			// publicKey, per !foundByPubkey). address already belongs to
-			// a different already-confirmed node — the same
-			// inconsistency as above, mirrored: since no node yet exists
-			// for publicKey, create a brand new one rather than
-			// corrupting the existing node at this address.
-			log.Printf("storage: address %s already belongs to a different confirmed node (pubkey %x); creating a separate node for pubkey %x", address, addrPubKey, publicKey)
-			newID, err := insertConfirmedNode(ctx, tx, address, publicKey, discoverySource)
-			if err != nil {
-				return Node{}, err
-			}
-			nodeID = newID
-		}
-
-	default:
-		// (a): !foundByPubkey && !foundByAddr — brand new pubkey and
-		// brand new address.
-		newID, err := insertConfirmedNode(ctx, tx, address, publicKey, discoverySource)
-		if err != nil {
-			return Node{}, err
-		}
-		nodeID = newID
-	}
-
-	n, err := getNodeByID(ctx, tx, nodeID)
-	if err != nil {
-		return Node{}, fmt.Errorf("storage: get upserted node: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return Node{}, fmt.Errorf("storage: commit: %w", err)
-	}
-	return n, nil
-}
-
-// UpsertConfirmedNodeByPubKey is UpsertConfirmedNode's address-less
-// sibling — see its doc comment on the Store interface for the full
-// rationale. It never looks up or touches node_addresses/nodes.address
-// for an existing row, and creates address = "" (never NULL — nodes.address
-// remains NOT NULL, see 0001_init.sql/0006_pubkey_identity.sql) for a
-// brand-new row.
-func (s *pgStore) UpsertConfirmedNodeByPubKey(ctx context.Context, publicKey []byte, discoverySource DiscoverySource) (Node, error) {
-	if len(publicKey) == 0 {
-		return Node{}, fmt.Errorf("storage: public_key is required")
-	}
-	if discoverySource == "" {
-		return Node{}, fmt.Errorf("storage: discovery_source is required")
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Node{}, fmt.Errorf("storage: begin tx: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op once committed
-
-	var nodeID uuid.UUID
-	found := true
-	if err := tx.QueryRow(ctx, `SELECT id FROM nodes WHERE public_key = $1`, publicKey).Scan(&nodeID); err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return Node{}, fmt.Errorf("storage: lookup node by pubkey: %w", err)
-		}
-		found = false
-	}
-
-	if found {
-		if err := bumpNodeSeen(ctx, tx, nodeID, discoverySource); err != nil {
-			return Node{}, err
-		}
-	} else {
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO nodes (address, public_key, discovery_source, tags, label, first_seen, last_seen)
-			VALUES ('', $1, $2, '{}'::jsonb, NULL, now(), now())
-			RETURNING id
-		`, publicKey, string(discoverySource)).Scan(&nodeID); err != nil {
-			return Node{}, fmt.Errorf("storage: insert confirmed node (no address): %w", err)
-		}
-	}
-
-	n, err := getNodeByID(ctx, tx, nodeID)
-	if err != nil {
-		return Node{}, fmt.Errorf("storage: get upserted node: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return Node{}, fmt.Errorf("storage: commit: %w", err)
-	}
-	return n, nil
 }
 
 func (s *pgStore) ListNodeAddresses(ctx context.Context, nodeID uuid.UUID) ([]NodeAddress, error) {

@@ -609,9 +609,10 @@ func handlePollNow(store storage.Store, grpcClient, p2pClient, walletHTTPClient 
 		// rows, not via this returned error (see its doc comment), so
 		// we don't abort on it; we still want to show the resulting
 		// node state either way.
-		pollErr := collector.PollOnce(ctx, grpcClient, p2pClient, walletHTTPClient, store, node)
+		node.Address = address
+		resolved, pollErr := collector.PollOnceResolved(ctx, grpcClient, p2pClient, walletHTTPClient, store, node)
 
-		updated, err := store.GetNode(ctx, node.ID)
+		updated, err := store.GetNode(r.Context(), resolved)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
