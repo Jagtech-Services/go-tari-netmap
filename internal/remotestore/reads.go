@@ -2,6 +2,8 @@ package remotestore
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sort"
 
 	"github.com/google/uuid"
@@ -9,20 +11,41 @@ import (
 	"github.com/Jagtech-Services/go-tari-netmap/internal/storage"
 )
 
-// matchesFilterLocked reports whether tn satisfies every set field of filter, mirroring
-// internal/storage's nodeFilterClauses predicate-by-predicate (DiscoverySource/Confirmed/
-// HasHealthChecks/Owned/ReachableSince), just evaluated in memory over this store's own local
-// trackedNode bookkeeping instead of via SQL. Callers must hold s.mu (or otherwise guarantee
-// tn is not concurrently mutated).
-//
-// ReachableSince is approximated: a cacheDerived node (learned via GET /nodes/seed_list,
-// which only ever returns nodes already gated on "reachable within
-// storage.DefaultSeedHealthWindow" server-side) is treated as always satisfying any
-// ReachableSince filter; a purely locally-tracked node (this satellite's own
-// UpsertDiscoveredNode/UpsertConfirmedNode calls) never satisfies one, since this store keeps
-// no actual health-check history timeline to check against. This is a one-sided
-// approximation, not a precise recency check -- see this package's doc comment for why that's
-// an accepted tradeoff for a store with this minimal a wire contract.
+func copyNode(n storage.Node) storage.Node {
+	n.PublicKey = slices.Clone(n.PublicKey)
+	n.Label = snapshotValue(n.Label)
+	n.Tags = maps.Clone(n.Tags)
+	return n
+}
+
+// Pin one immutable generation for the responder's ListNodes and
+// ListNodeAddressesForNodes pair. Other Store operations use scanner state.
+type peerSnapshot struct {
+	storage.Store
+	nodes map[uuid.UUID]*trackedNode
+}
+
+func (s *Store) SeedSnapshot() storage.Store {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return peerSnapshot{Store: s, nodes: s.eligibleLocked()}
+}
+
+func (s *Store) eligibleLocked() map[uuid.UUID]*trackedNode {
+	if s.seeds.fresh(s.cfg.SeedMaxAge) {
+		return s.seeds.nodes
+	}
+	return nil
+}
+
+func (v peerSnapshot) ListNodes(ctx context.Context, filter storage.NodeFilter) ([]storage.Node, error) {
+	return listNodes(v.nodes, filter), nil
+}
+
+func (v peerSnapshot) ListNodeAddressesForNodes(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]storage.NodeAddress, error) {
+	return addressesForNodes(v.nodes, ids, nil), nil
+}
+
 func matchesFilterLocked(tn *trackedNode, filter storage.NodeFilter) bool {
 	n := tn.node
 
@@ -41,25 +64,32 @@ func matchesFilterLocked(tn *trackedNode, filter storage.NodeFilter) bool {
 	if filter.Owned != nil && *filter.Owned != isOwnedTags(n.Tags) {
 		return false
 	}
-	if filter.ReachableSince != nil && !tn.cacheDerived {
-		return false
-	}
 
 	return true
 }
 
-// listNodesLocked applies filter over every tracked node, sorted by address (matching
-// pgStore's own ORDER BY address) and Limit/Offset-paginated exactly like pgStore.ListNodes.
-// Callers must hold s.mu.
+// ReachableSince on a satellite means the current central opt-in and
+// health window. Local probes never qualify a peer for publication.
 func (s *Store) listNodesLocked(filter storage.NodeFilter) []storage.Node {
-	matched := make([]storage.Node, 0, len(s.nodes))
-	for _, tn := range s.nodes {
+	if filter.ReachableSince != nil {
+		return listNodes(s.eligibleLocked(), filter)
+	}
+	return listNodes(s.nodes, filter)
+}
+
+func listNodes(nodes map[uuid.UUID]*trackedNode, filter storage.NodeFilter) []storage.Node {
+	matched := make([]storage.Node, 0, len(nodes))
+	for _, tn := range nodes {
 		if matchesFilterLocked(tn, filter) {
-			matched = append(matched, tn.node)
+			matched = append(matched, copyNode(tn.node))
 		}
 	}
-	sort.Slice(matched, func(i, j int) bool { return matched[i].Address < matched[j].Address })
-
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].Address == matched[j].Address {
+			return slices.Compare(matched[i].ID[:], matched[j].ID[:]) < 0
+		}
+		return matched[i].Address < matched[j].Address
+	})
 	if filter.Offset > 0 {
 		if filter.Offset >= len(matched) {
 			return []storage.Node{}
@@ -98,11 +128,11 @@ func (s *Store) CountNodes(ctx context.Context, filter storage.NodeFilter) (int,
 func (s *Store) GetNode(ctx context.Context, id uuid.UUID) (storage.Node, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tn, ok := s.nodes[id]
+	tn, ok := s.nodes[s.canonicalLocked(id)]
 	if !ok {
 		return storage.Node{}, storage.ErrNotFound
 	}
-	return tn.node, nil
+	return copyNode(tn.node), nil
 }
 
 // ListNodeAddresses implements storage.Store, returning every address this store has ever
@@ -114,7 +144,7 @@ func (s *Store) GetNode(ctx context.Context, id uuid.UUID) (storage.Node, error)
 func (s *Store) ListNodeAddresses(ctx context.Context, nodeID uuid.UUID) ([]storage.NodeAddress, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tn, ok := s.nodes[nodeID]
+	tn, ok := s.nodes[s.canonicalLocked(nodeID)]
 	if !ok {
 		return []storage.NodeAddress{}, nil
 	}
@@ -123,18 +153,23 @@ func (s *Store) ListNodeAddresses(ctx context.Context, nodeID uuid.UUID) ([]stor
 	return out, nil
 }
 
-// ListNodeAddressesForNodes implements storage.Store, the batch form of ListNodeAddresses --
-// used directly by cmd/netmap-p2p-responder's peerListProvider. The returned map always has
-// one entry per input nodeID, even for a node with zero known addresses (should not happen in
-// practice, given a node only ever enters this store's tracking via an address in the first
-// place, but guarded anyway for parity with pgStore's own contract).
+// ListNodeAddressesForNodes is the batch form of ListNodeAddresses. Both
+// methods accept a pre-promotion ID from a running probe.
 func (s *Store) ListNodeAddressesForNodes(ctx context.Context, nodeIDs []uuid.UUID) (map[uuid.UUID][]storage.NodeAddress, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	return addressesForNodes(s.nodes, nodeIDs, s.canonicalLocked), nil
+}
+
+func addressesForNodes(nodes map[uuid.UUID]*trackedNode, nodeIDs []uuid.UUID, canonical func(uuid.UUID) uuid.UUID) map[uuid.UUID][]storage.NodeAddress {
 	out := make(map[uuid.UUID][]storage.NodeAddress, len(nodeIDs))
 	for _, id := range nodeIDs {
-		tn, ok := s.nodes[id]
+		key := id
+		if canonical != nil {
+			key = canonical(id)
+		}
+		tn, ok := nodes[key]
 		if !ok {
 			out[id] = []storage.NodeAddress{}
 			continue
@@ -143,5 +178,5 @@ func (s *Store) ListNodeAddressesForNodes(ctx context.Context, nodeIDs []uuid.UU
 		copy(addrs, tn.addresses)
 		out[id] = addrs
 	}
-	return out, nil
+	return out
 }

@@ -1,6 +1,8 @@
 package remotestore
 
 import (
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,48 +30,124 @@ func deterministicNodeID(address string) uuid.UUID {
 	return uuid.NewSHA1(addressNamespace, []byte(address))
 }
 
-// resolveNodeIDLocked returns the uuid.UUID this Store associates with address: the real,
-// central-authoritative ID if a GET /nodes/seed_list refresh has already revealed one for
-// this address (or any of its known aliases), otherwise a newly minted (and thereafter
-// remembered) deterministicNodeID. Callers must hold s.mu.
-func (s *Store) resolveNodeIDLocked(address string) uuid.UUID {
-	if id, ok := s.idByAddress[address]; ok {
-		return id
+// Prefer a confirmed key over an address. Addresses may legitimately be
+// shared by different confirmed nodes. A cached key is never overwritten by
+// a later handshake at the same endpoint.
+func (s *Store) resolveNodeIDLocked(address string, publicKey []byte) uuid.UUID {
+	local := s.idByAddress[address]
+	if len(publicKey) > 0 {
+		if id, ok := s.idByKey[string(publicKey)]; ok {
+			if old := s.nodes[local]; old != nil && len(old.node.PublicKey) == 0 {
+				s.mergeLocked(local, s.nodes[id])
+			}
+			return id
+		}
+		if local != uuid.Nil && len(s.nodes[local].node.PublicKey) == 0 {
+			return local
+		}
+	} else {
+		if id := s.seeds.byAddress[address]; id != uuid.Nil && s.seeds.fresh(s.cfg.SeedMaxAge) {
+			return id
+		}
+		if local != uuid.Nil {
+			return local
+		}
 	}
+
 	id := deterministicNodeID(address)
-	s.idByAddress[address] = id
+	if s.nodes[id] != nil || s.redirect[id] != uuid.Nil {
+		// Keep the old handle usable for probes already in flight.
+		id = uuid.NewSHA1(addressNamespace, append([]byte(address+"\x00"), publicKey...))
+	}
 	return id
 }
 
-// ensureTrackedLocked returns the trackedNode for id, creating an empty one keyed by address
-// if this is the first time id has been seen, and ensuring address is recorded among its
-// known addresses and reverse-mapped back to id. Callers must hold s.mu.
-func (s *Store) ensureTrackedLocked(id uuid.UUID, address string) *trackedNode {
-	tn, ok := s.nodes[id]
-	if !ok {
-		tn = &trackedNode{node: storage.Node{ID: id, Address: address}}
-		s.nodes[id] = tn
+func (s *Store) canonicalLocked(id uuid.UUID) uuid.UUID {
+	for s.redirect[id] != uuid.Nil {
+		id = s.redirect[id]
 	}
-	if tn.node.Address == "" {
-		tn.node.Address = address
-	}
+	return id
+}
 
-	found := false
-	for _, a := range tn.addresses {
-		if a.Address == address {
-			found = true
-			break
+func (s *Store) reportAddressLocked(id uuid.UUID) (string, bool) {
+	if address, ok := s.addressByID[id]; ok {
+		return address, true
+	}
+	address, ok := s.seeds.withdrawn[id]
+	return address, ok
+}
+
+// Keep all historical aliases in the scanner, including a confirmed address
+// missing from a later seed list. Publication never reads this slice.
+func (tn *trackedNode) rememberAddress(a storage.NodeAddress) {
+	for i := range tn.addresses {
+		known := &tn.addresses[i]
+		if known.Address == a.Address {
+			if a.FirstSeen.Before(known.FirstSeen) {
+				known.FirstSeen = a.FirstSeen
+			}
+			if a.LastSeen.After(known.LastSeen) {
+				known.LastSeen = a.LastSeen
+			}
+			return
 		}
 	}
-	if !found {
-		now := time.Now()
-		tn.addresses = append(tn.addresses, storage.NodeAddress{NodeID: id, Address: address, FirstSeen: now, LastSeen: now})
-	}
+	a.NodeID = tn.node.ID
+	tn.addresses = append(tn.addresses, a)
+}
 
-	s.idByAddress[address] = id
-	if _, ok := s.addressByID[id]; !ok {
+// mergeLocked retires a compatible local ID. Never rewrite records already
+// queued, or the original address a running probe received with its old ID.
+func (s *Store) mergeLocked(oldID uuid.UUID, dst *trackedNode) {
+	src := s.nodes[oldID]
+	if src == nil || dst.node.ID == oldID {
+		return
+	}
+	if src.node.FirstSeen.Before(dst.node.FirstSeen) {
+		dst.node.FirstSeen = src.node.FirstSeen
+	}
+	if src.node.LastSeen.After(dst.node.LastSeen) {
+		dst.node.LastSeen = src.node.LastSeen
+	}
+	if dst.node.Label == nil {
+		dst.node.Label = src.node.Label
+	}
+	if len(src.node.Tags) > 0 {
+		tags := maps.Clone(src.node.Tags)
+		maps.Copy(tags, dst.node.Tags)
+		dst.node.Tags = tags
+	}
+	if src.node.DiscoverySource != dst.node.DiscoverySource {
+		dst.node.DiscoverySource = storage.DiscoverySourceBoth
+	}
+	for _, a := range src.addresses {
+		dst.rememberAddress(a)
+		if s.idByAddress[a.Address] == oldID {
+			s.idByAddress[a.Address] = dst.node.ID
+		}
+	}
+	dst.local = dst.local || src.local
+	dst.hasHealthChecks = dst.hasHealthChecks || src.hasHealthChecks
+	for _, h := range slices.Backward(src.history) {
+		dst.rememberProbe(h)
+	}
+	if len(src.node.PublicKey) != 0 {
+		s.idByKey[string(src.node.PublicKey)] = dst.node.ID
+	}
+	s.redirect[oldID] = dst.node.ID
+	delete(s.nodes, oldID)
+}
+
+func (s *Store) ensureTrackedLocked(id uuid.UUID, address string, now time.Time) *trackedNode {
+	tn := s.nodes[id]
+	if tn == nil {
+		tn = &trackedNode{node: storage.Node{ID: id, Address: address, FirstSeen: now}}
+		s.nodes[id] = tn
 		s.addressByID[id] = address
 	}
+	tn.local = true
+	tn.rememberAddress(storage.NodeAddress{Address: address, FirstSeen: now, LastSeen: now})
+	s.idByAddress[address] = id
 	return tn
 }
 

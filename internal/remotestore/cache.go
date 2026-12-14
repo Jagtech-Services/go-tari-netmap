@@ -1,11 +1,13 @@
 package remotestore
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,30 +33,72 @@ type seedListWireResponse struct {
 	Since      string                  `json:"since"`
 }
 
-// refreshCache fetches GET /nodes/seed_list and merges its candidates into this store's local
-// node cache. Every candidate becomes (or updates) a cacheDerived trackedNode keyed by its
-// real, central-authoritative NodeID -- this is the ONE path by which a real (non-synthetic)
-// uuid.UUID ever enters this store's bookkeeping (see identity.go's doc comment).
-//
-// What is faithfully carried over: NodeID, PublicKey, Label, and every known Address (all of
-// which become idByAddress entries pointing at NodeID, so a later local
-// UpsertDiscoveredNode/UpsertConfirmedNode call for any of them resolves to the real ID
-// instead of minting a synthetic one -- see resolveNodeIDLocked's "soft transition" doc
-// comment).
-//
-// What is NOT faithfully carried, and why: api.PublicSeedCandidate (the wire type GET
-// /nodes/seeds and GET /nodes/seed_list both actually serve) carries no Tags field at all, so
-// a cached node's Owned status (isOwnedTags) is always false regardless of the real central
-// tags -- and no discovery_source field, so DiscoverySource is synthesized as
-// storage.DiscoverySourceBoth for every cached entry (a reasonable stand-in: every
-// GET /nodes/seed_list candidate is, by construction, already gated on discovery_source IN
-// ('registry_submitted', 'both') server-side -- see storage.Store.ListSeedCandidates). See
-// this package's doc comment for the accepted-tradeoff framing.
-//
-// hasHealthChecks is set true for every cached entry: GET /nodes/seed_list only ever returns
-// nodes already gated on "at least one reachable=true health check within
-// storage.DefaultSeedHealthWindow" server-side, so this is a safe, meaningful inference, not
-// a guess.
+// A complete generation of approved public keys and their exact addresses.
+// Never share its mutable node fields with scanner state.
+type seedSnapshot struct {
+	refreshed time.Time
+	nodes     map[uuid.UUID]*trackedNode
+	byAddress map[string]uuid.UUID
+
+	// Keep the previous generation's withdrawn handles for in-flight
+	// probes only. They never appear in publication or discovery lookups.
+	withdrawn map[uuid.UUID]string
+}
+
+func (v seedSnapshot) fresh(maxAge time.Duration) bool {
+	return !v.refreshed.IsZero() && time.Since(v.refreshed) < maxAge
+}
+
+// A successful explicit [] withdraws all eligible peers. A malformed body or
+// missing/null candidates list is a failed refresh and cannot renew the TTL.
+func parseSeeds(body io.Reader) (seedSnapshot, error) {
+	var parsed seedListWireResponse
+	decoder := json.NewDecoder(body)
+	if err := decoder.Decode(&parsed); err != nil {
+		return seedSnapshot{}, errRemoteStore("decode seed_list response: %w", err)
+	}
+	if parsed.Candidates == nil || decoder.Decode(new(any)) != io.EOF {
+		return seedSnapshot{}, errRemoteStore("invalid seed_list response")
+	}
+	next := seedSnapshot{
+		refreshed: time.Now(),
+		nodes:     make(map[uuid.UUID]*trackedNode, len(parsed.Candidates)),
+		byAddress: make(map[string]uuid.UUID),
+	}
+	keys := make(map[string]bool)
+	for _, c := range parsed.Candidates {
+		key, err := hex.DecodeString(c.PublicKey)
+		if err != nil || len(key) == 0 || len(c.Addresses) == 0 || c.NodeID == uuid.Nil || next.nodes[c.NodeID] != nil || keys[string(key)] {
+			return seedSnapshot{}, errRemoteStore("invalid or duplicate seed_list candidate %s", c.NodeID)
+		}
+		keys[string(key)] = true
+		tn := &trackedNode{
+			node: storage.Node{
+				ID: c.NodeID, Address: c.Addresses[0], PublicKey: key,
+				DiscoverySource: storage.DiscoverySourceBoth, Label: c.Label,
+				FirstSeen: next.refreshed, LastSeen: next.refreshed,
+			},
+			hasHealthChecks: true,
+		}
+		for _, address := range c.Addresses {
+			if strings.TrimSpace(address) == "" {
+				return seedSnapshot{}, errRemoteStore("empty seed address for %s", c.NodeID)
+			}
+			tn.rememberAddress(storage.NodeAddress{Address: address, FirstSeen: next.refreshed, LastSeen: next.refreshed})
+			// Ambiguous addresses require an actual public key to reconcile.
+			if prev, ok := next.byAddress[address]; ok && prev != c.NodeID {
+				next.byAddress[address] = uuid.Nil
+			} else {
+				next.byAddress[address] = c.NodeID
+			}
+		}
+		next.nodes[c.NodeID] = tn
+	}
+	return next, nil
+}
+
+// refreshCache validates the entire response before committing a generation.
+// Central has already applied opt-in, reachability and collector exclusions.
 func (s *Store) refreshCache(ctx context.Context) error {
 	url := strings.TrimRight(s.cfg.BaseURL, "/") + "/nodes/seed_list"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -73,9 +117,9 @@ func (s *Store) refreshCache(ctx context.Context) error {
 		return errRemoteStore("fetch seed_list: unexpected status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
-	var parsed seedListWireResponse
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return errRemoteStore("decode seed_list response: %w", err)
+	next, err := parseSeeds(resp.Body)
+	if err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -83,50 +127,52 @@ func (s *Store) refreshCache(ctx context.Context) error {
 	if s.closed {
 		return nil
 	}
-
-	now := time.Now()
-	for _, c := range parsed.Candidates {
-		if len(c.Addresses) == 0 {
-			s.logf("remotestore: seed_list candidate %s has zero addresses, skipping", c.NodeID)
-			continue
+	for id, seed := range next.nodes {
+		if cur := s.nodes[id]; cur != nil && len(cur.node.PublicKey) > 0 && !bytes.Equal(cur.node.PublicKey, seed.node.PublicKey) {
+			return errRemoteStore("seed_list changed the key of confirmed ID %s", id)
 		}
-		pubkey, err := hex.DecodeString(c.PublicKey)
-		if err != nil {
-			s.logf("remotestore: seed_list candidate %s has invalid hex public_key %q, skipping: %v", c.NodeID, c.PublicKey, err)
-			continue
-		}
-
-		firstSeen := now
-		if existing, ok := s.nodes[c.NodeID]; ok {
-			firstSeen = existing.node.FirstSeen
-		}
-
-		primary := c.Addresses[0]
-		tn := &trackedNode{
-			node: storage.Node{
-				ID:              c.NodeID,
-				Address:         primary,
-				PublicKey:       pubkey,
-				DiscoverySource: storage.DiscoverySourceBoth,
-				Tags:            map[string]any{},
-				Label:           c.Label,
-				FirstSeen:       firstSeen,
-				LastSeen:        now,
-			},
-			hasHealthChecks: true,
-			cacheDerived:    true,
-		}
-
-		addrs := make([]storage.NodeAddress, 0, len(c.Addresses))
-		for _, a := range c.Addresses {
-			addrs = append(addrs, storage.NodeAddress{NodeID: c.NodeID, Address: a, FirstSeen: firstSeen, LastSeen: now})
-			s.idByAddress[a] = c.NodeID
-		}
-		tn.addresses = addrs
-		s.addressByID[c.NodeID] = primary
-
-		s.nodes[c.NodeID] = tn
 	}
 
+	for id, seed := range next.nodes {
+		tn := s.nodes[id]
+		if tn == nil {
+			tn = &trackedNode{node: copyNode(seed.node)}
+			s.nodes[id] = tn
+		}
+		// A central restore can re-introduce an ID previously folded into
+		// another. Remove the old redirect before moving that key back.
+		delete(s.redirect, id)
+		s.mergeLocked(s.idByKey[string(seed.node.PublicKey)], tn)
+		for _, a := range seed.addresses {
+			localID := s.idByAddress[a.Address]
+			if old := s.nodes[localID]; old != nil && len(old.node.PublicKey) == 0 && next.byAddress[a.Address] == id {
+				s.mergeLocked(localID, tn)
+			}
+			tn.rememberAddress(a)
+		}
+		tn.node.PublicKey = slices.Clone(seed.node.PublicKey)
+		tn.node.Address = seed.node.Address
+		tn.node.DiscoverySource = storage.DiscoverySourceBoth
+		if !tn.local || seed.node.Label != nil {
+			tn.node.Label = snapshotValue(seed.node.Label)
+		}
+		tn.node.LastSeen = next.refreshed
+		tn.hasHealthChecks = true
+		s.idByKey[string(seed.node.PublicKey)] = id
+		s.addressByID[id] = seed.node.Address
+	}
+	// A withdrawn source-only node no longer belongs to the scanner. A
+	// locally observed peer keeps its history independently of publication.
+	next.withdrawn = make(map[uuid.UUID]string)
+	for id := range s.seeds.nodes {
+		tn := s.nodes[id]
+		if next.nodes[id] == nil && tn != nil && !tn.local {
+			delete(s.nodes, id)
+			delete(s.idByKey, string(tn.node.PublicKey))
+			next.withdrawn[id] = s.addressByID[id]
+			delete(s.addressByID, id)
+		}
+	}
+	s.seeds = next
 	return nil
 }

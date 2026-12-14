@@ -74,9 +74,18 @@ func (s *Store) UpsertDiscoveredNode(ctx context.Context, address string, discov
 	if s.closed {
 		return storage.Node{}, errClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return storage.Node{}, err
+	}
 
-	id := s.resolveNodeIDLocked(address)
-	tn := s.ensureTrackedLocked(id, address)
+	record := reportWireDiscoveredNode{Address: address}
+	q, err := s.admitLocked(record)
+	if err != nil {
+		return storage.Node{}, err
+	}
+	record.queued = q
+	id := s.resolveNodeIDLocked(address, nil)
+	tn := s.ensureTrackedLocked(id, address, q.at)
 
 	if tn.node.DiscoverySource == "" {
 		tn.node.DiscoverySource = discoverySource
@@ -93,18 +102,14 @@ func (s *Store) UpsertDiscoveredNode(ctx context.Context, address string, discov
 		s.logf("remotestore: UpsertDiscoveredNode(%s) received non-empty tags %v -- merged into this store's local copy only, NOT propagated to the central API (today's report wire contract has no field for arbitrary tag propagation; only self_identity->role=collector is supported)", address, tags)
 	}
 	if label != nil {
-		tn.node.Label = label
+		tn.node.Label = snapshotValue(label)
 	}
-	now := time.Now()
-	if tn.node.FirstSeen.IsZero() {
-		tn.node.FirstSeen = now
-	}
-	tn.node.LastSeen = now
+	tn.node.LastSeen = q.at
 
-	s.pendingDiscovered = append(s.pendingDiscovered, reportWireDiscoveredNode{Address: address})
+	s.pendingDiscovered = append(s.pendingDiscovered, record)
 	s.maybeSignalFlushLocked()
 
-	return tn.node, nil
+	return copyNode(tn.node), nil
 }
 
 // UpsertConfirmedNode implements storage.Store. It resolves/creates a local trackedNode for
@@ -127,9 +132,21 @@ func (s *Store) UpsertConfirmedNode(ctx context.Context, address string, publicK
 	if s.closed {
 		return storage.Node{}, errClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return storage.Node{}, err
+	}
 
-	id := s.resolveNodeIDLocked(address)
-	tn := s.ensureTrackedLocked(id, address)
+	record := reportWireConfirmedNode{
+		Address: address, PublicKey: hex.EncodeToString(publicKey), DiscoverySource: string(discoverySource),
+	}
+	q, err := s.admitLocked(record)
+	if err != nil {
+		return storage.Node{}, err
+	}
+	record.queued = q
+	id := s.resolveNodeIDLocked(address, publicKey)
+	tn := s.ensureTrackedLocked(id, address, q.at)
+	s.idByKey[string(publicKey)] = id
 
 	tn.node.PublicKey = append([]byte(nil), publicKey...)
 	if tn.node.DiscoverySource == "" {
@@ -137,20 +154,12 @@ func (s *Store) UpsertConfirmedNode(ctx context.Context, address string, publicK
 	} else if tn.node.DiscoverySource != discoverySource {
 		tn.node.DiscoverySource = storage.DiscoverySourceBoth
 	}
-	now := time.Now()
-	if tn.node.FirstSeen.IsZero() {
-		tn.node.FirstSeen = now
-	}
-	tn.node.LastSeen = now
+	tn.node.LastSeen = q.at
 
-	s.pendingConfirmed = append(s.pendingConfirmed, reportWireConfirmedNode{
-		Address:         address,
-		PublicKey:       hex.EncodeToString(publicKey),
-		DiscoverySource: string(discoverySource),
-	})
+	s.pendingConfirmed = append(s.pendingConfirmed, record)
 	s.maybeSignalFlushLocked()
 
-	return tn.node, nil
+	return copyNode(tn.node), nil
 }
 
 // RecordHealthCheck implements storage.Store. in.NodeID must be an ID this Store has
@@ -170,8 +179,11 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 	if s.closed {
 		return errClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	address, ok := s.addressByID[in.NodeID]
+	address, ok := s.reportAddressLocked(in.NodeID)
 	if !ok {
 		return errRemoteStore("record health check: unknown node id %s (never resolved by this store instance)", in.NodeID)
 	}
@@ -180,12 +192,7 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 	if err != nil {
 		return err
 	}
-	if tn, ok := s.nodes[in.NodeID]; ok {
-		tn.hasHealthChecks = true
-		tn.node.LastSeen = event.ObservedAt
-	}
-
-	s.pendingHealth = append(s.pendingHealth, reportWireHealthCheck{
+	record := reportWireHealthCheck{
 		observation:           event,
 		Address:               address,
 		Reachable:             in.Reachable,
@@ -198,7 +205,23 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 		C29Hashrate:           snapshotValue(in.C29Hashrate),
 		Sha3xHashrate:         snapshotValue(in.Sha3xHashrate),
 		PeerIdentityUpdatedAt: snapshotValue(in.PeerIdentityUpdatedAt),
-	})
+	}
+	q, err := s.admitLocked(record)
+	if err != nil {
+		return err
+	}
+	record.queued = q
+	if tn := s.nodes[s.canonicalLocked(in.NodeID)]; tn != nil {
+		tn.local = true
+		tn.hasHealthChecks = true
+		tn.node.LastSeen = event.ObservedAt
+		if _, known := s.idByAddress[address]; !known {
+			s.idByAddress[address] = tn.node.ID
+		}
+		s.probeSequence++
+		tn.rememberProbe(probeResult{event, in.ProbeSource, in.Reachable, s.probeSequence})
+	}
+	s.pendingHealth = append(s.pendingHealth, record)
 	s.maybeSignalFlushLocked()
 	return nil
 }
@@ -215,12 +238,15 @@ func (s *Store) RecordPeerEdgeObservation(ctx context.Context, fromNodeID, toNod
 	if s.closed {
 		return errClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	fromAddr, ok := s.addressByID[fromNodeID]
+	fromAddr, ok := s.reportAddressLocked(fromNodeID)
 	if !ok {
 		return errRemoteStore("record peer edge: unknown from-node id %s (never resolved by this store instance)", fromNodeID)
 	}
-	toAddr, ok := s.addressByID[toNodeID]
+	toAddr, ok := s.reportAddressLocked(toNodeID)
 	if !ok {
 		return errRemoteStore("record peer edge: unknown to-node id %s (never resolved by this store instance)", toNodeID)
 	}
@@ -229,11 +255,13 @@ func (s *Store) RecordPeerEdgeObservation(ctx context.Context, fromNodeID, toNod
 	if err != nil {
 		return err
 	}
-	s.pendingEdges = append(s.pendingEdges, reportWirePeerEdge{
-		observation: event,
-		FromAddress: fromAddr,
-		ToAddress:   toAddr,
-	})
+	record := reportWirePeerEdge{observation: event, FromAddress: fromAddr, ToAddress: toAddr}
+	q, err := s.admitLocked(record)
+	if err != nil {
+		return err
+	}
+	record.queued = q
+	s.pendingEdges = append(s.pendingEdges, record)
 	s.maybeSignalFlushLocked()
 	return nil
 }

@@ -28,12 +28,14 @@ type reportWireRequest struct {
 }
 
 type reportWireConfirmedNode struct {
+	queued
 	Address         string `json:"address"`
 	PublicKey       string `json:"public_key"`
 	DiscoverySource string `json:"discovery_source"`
 }
 
 type reportWireDiscoveredNode struct {
+	queued
 	Address string `json:"address"`
 }
 
@@ -45,6 +47,7 @@ type observation struct {
 }
 
 type reportWireHealthCheck struct {
+	queued
 	observation
 	Address               string     `json:"address"`
 	Reachable             bool       `json:"reachable"`
@@ -60,6 +63,7 @@ type reportWireHealthCheck struct {
 }
 
 type reportWirePeerEdge struct {
+	queued
 	observation
 	FromAddress string `json:"from_address"`
 	ToAddress   string `json:"to_address"`
@@ -105,14 +109,6 @@ func batchPrefix[T any](items []T, count int) []T {
 	return items[:count:count]
 }
 
-func discardPrefix[T any](items []T, count int) []T {
-	if len(items) == count {
-		return nil
-	}
-	clear(items[:count])
-	return items[count:]
-}
-
 // flushOnce drains the records pending at entry in bounded requests. New
 // arrivals stay queued for the next trigger. Self-identity is included on
 // every request, even an otherwise empty periodic heartbeat.
@@ -136,13 +132,15 @@ func (s *Store) flush(ctx context.Context, closing bool) error {
 	s.flushing = remaining.total()
 	s.mu.Unlock()
 
-	if remaining.total() == 0 && len(s.cfg.SelfAddresses) == 0 {
-		return nil
-	}
-
 	limit := s.flushBatchSize()
 	for {
 		s.mu.Lock()
+		remaining = s.expireLocked(time.Now(), remaining)
+		s.flushing = remaining.total()
+		if s.flushing == 0 && len(s.cfg.SelfAddresses) == 0 {
+			s.mu.Unlock()
+			return nil
+		}
 		batch := remaining.bounded(limit)
 		if s.retry.total() > 0 {
 			// Older central servers deduplicate by raw body. Reuse the exact
@@ -150,6 +148,10 @@ func (s *Store) flush(ctx context.Context, closing bool) error {
 			// If forced to split again, each observation retains its own ID.
 			batch = s.retry.bounded(limit)
 		}
+		if s.firstFlushAttempt.IsZero() {
+			s.firstFlushAttempt = time.Now()
+		}
+		s.inFlight = batch.total()
 		req := reportWireRequest{
 			SelfIdentity:    s.cfg.SelfAddresses,
 			ConfirmedNodes:  batchPrefix(s.pendingConfirmed, batch.confirmed),
@@ -164,20 +166,15 @@ func (s *Store) flush(ctx context.Context, closing bool) error {
 		resp, err := s.postReport(ctx, req)
 
 		s.mu.Lock()
+		s.inFlight = 0
 		s.recordFlushResultLocked(err)
 		if err != nil {
 			s.retry = batch
 			s.flushing = 0
 		} else {
 			s.retry = batchCounts{}
-			s.pendingConfirmed = discardPrefix(s.pendingConfirmed, batch.confirmed)
-			s.pendingDiscovered = discardPrefix(s.pendingDiscovered, batch.discovered)
-			s.pendingHealth = discardPrefix(s.pendingHealth, batch.health)
-			s.pendingEdges = discardPrefix(s.pendingEdges, batch.edges)
-			remaining.confirmed -= batch.confirmed
-			remaining.discovered -= batch.discovered
-			remaining.health -= batch.health
-			remaining.edges -= batch.edges
+			s.discardLocked(batch)
+			remaining = remaining.minus(batch)
 			s.flushing = remaining.total()
 		}
 		s.mu.Unlock()
