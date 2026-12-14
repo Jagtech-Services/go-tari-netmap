@@ -72,6 +72,11 @@ type Store interface {
 	// placeholder id(s) being retired.
 	UpsertConfirmedNode(ctx context.Context, address string, publicKey []byte, discoverySource DiscoverySource) (Node, error)
 
+	// UpsertReportedNode records a satellite's P2P observation. An empty
+	// key means address-only discovery. The server caps observedAt at
+	// statement time and uses that time for legacy reports without a date.
+	UpsertReportedNode(ctx context.Context, address string, publicKey []byte, observedAt *time.Time) (Node, error)
+
 	// UpsertConfirmedNodeByPubKey is UpsertConfirmedNode's address-less
 	// sibling: it records/ensures a node row for a confirmed pubkey
 	// WITHOUT any address at all — no node_addresses row is touched,
@@ -150,6 +155,10 @@ type Store interface {
 	// GetNode returns a single node by ID. Returns ErrNotFound if no such
 	// node exists.
 	GetNode(ctx context.Context, id uuid.UUID) (Node, error)
+
+	// GetReportedNode checks a previously confirmed address/key pair without
+	// refreshing it. Returns ErrNotFound if the association is unknown.
+	GetReportedNode(ctx context.Context, address string, publicKey []byte) (Node, error)
 
 	// RecordHealthCheck inserts one health-check result row.
 	RecordHealthCheck(ctx context.Context, in HealthCheckInput) error
@@ -532,16 +541,15 @@ func getNodeByID(ctx context.Context, q rowQuerier, id uuid.UUID) (Node, error) 
 	return n, nil
 }
 
-// ensureNodeAddress upserts a node_addresses row for (nodeID, address),
-// bumping last_seen if the row already exists. Use the statement time
-// after taking the identity locks. Transaction time can predate a writer
-// that committed while we were waiting for that same address.
-func ensureNodeAddress(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, address string) error {
+// ensureNodeAddress advances an association only at its own observation
+// time. PostgreSQL LEAST ignores NULL and caps future timestamps at the
+// statement time after the identity locks have been acquired.
+func ensureNodeAddress(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, address string, observedAt *time.Time) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO node_addresses (node_id, address, first_seen, last_seen)
-		VALUES ($1, $2, statement_timestamp(), statement_timestamp())
-		ON CONFLICT (node_id, address) DO UPDATE SET last_seen = GREATEST(node_addresses.last_seen, statement_timestamp())
-	`, nodeID, address)
+		VALUES ($1, $2, LEAST($3::timestamptz, statement_timestamp()), LEAST($3::timestamptz, statement_timestamp()))
+		ON CONFLICT (node_id, address) DO UPDATE SET last_seen = GREATEST(node_addresses.last_seen, EXCLUDED.last_seen)
+	`, nodeID, address, observedAt)
 	if err != nil {
 		return fmt.Errorf("storage: upsert node_addresses: %w", err)
 	}
@@ -551,13 +559,13 @@ func ensureNodeAddress(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, address
 // bumpNodeSeen bumps a node's last_seen and merges discoverySource into
 // its stored discovery_source (to DiscoverySourceBoth if they differ),
 // mirroring the old UpsertNode's merge semantics.
-func bumpNodeSeen(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, discoverySource DiscoverySource) error {
+func bumpNodeSeen(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, discoverySource DiscoverySource, observedAt *time.Time) error {
 	_, err := tx.Exec(ctx, `
 		UPDATE nodes SET
 			discovery_source = CASE WHEN discovery_source = $1 THEN discovery_source ELSE 'both' END,
-			last_seen = GREATEST(last_seen, statement_timestamp())
+			last_seen = GREATEST(last_seen, LEAST($3::timestamptz, statement_timestamp()))
 		WHERE id = $2
-	`, string(discoverySource), nodeID)
+	`, string(discoverySource), nodeID, observedAt)
 	if err != nil {
 		return fmt.Errorf("storage: bump node last_seen: %w", err)
 	}
@@ -851,6 +859,23 @@ func (s *pgStore) CountNodes(ctx context.Context, filter NodeFilter) (int, error
 
 func (s *pgStore) GetNode(ctx context.Context, id uuid.UUID) (Node, error) {
 	return getNodeByID(ctx, s.pool, id)
+}
+
+func (s *pgStore) GetReportedNode(ctx context.Context, address string, publicKey []byte) (Node, error) {
+	if len(publicKey) == 0 {
+		return Node{}, ErrNotFound
+	}
+	n, err := scanNode(s.pool.QueryRow(ctx, `SELECT `+nodeColumns+` FROM nodes n
+        WHERE n.public_key=$1 AND (lower(n.address)=lower($2) OR EXISTS (
+            SELECT 1 FROM node_addresses a WHERE a.node_id=n.id AND lower(a.address)=lower($2)
+        ))`, publicKey, address))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Node{}, ErrNotFound
+	}
+	if err != nil {
+		return Node{}, fmt.Errorf("storage: get node by public key: %w", err)
+	}
+	return n, nil
 }
 
 func (s *pgStore) RecordHealthCheck(ctx context.Context, in HealthCheckInput) error {

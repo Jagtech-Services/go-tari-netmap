@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -50,9 +52,8 @@ type collectorReportRequest struct {
 	// DiscoveredNodes are placeholder addresses seen via a peer walk, not yet confirmed.
 	DiscoveredNodes []collectorReportDiscoveredNode `json:"discovered_nodes"`
 
-	// HealthChecks reference addresses, not internal node UUIDs -- this collector has no
-	// central node IDs of its own, so the handler resolves address -> node ID server-side
-	// via the same upsert calls used elsewhere in this repo (see resolveReportedNodeID).
+	// HealthChecks carry the address and, when known, the observed public key.
+	// The collector does not know the central database ID.
 	HealthChecks []collectorReportHealthCheck `json:"health_checks"`
 
 	// PeerEdges are directed (from_address, to_address) pairs this collector observed via
@@ -61,7 +62,8 @@ type collectorReportRequest struct {
 }
 
 type collectorReportConfirmedNode struct {
-	Address string `json:"address"`
+	Address    string     `json:"address"`
+	ObservedAt *time.Time `json:"observed_at,omitempty"`
 	// PublicKey is hex-encoded, matching this repo's other hex-over-the-wire pubkey
 	// convention (see PublicSeedCandidate.PublicKey).
 	PublicKey       string `json:"public_key"`
@@ -69,7 +71,8 @@ type collectorReportConfirmedNode struct {
 }
 
 type collectorReportDiscoveredNode struct {
-	Address string `json:"address"`
+	Address    string     `json:"address"`
+	ObservedAt *time.Time `json:"observed_at,omitempty"`
 }
 
 // Both fields are optional as a pair for satellites deployed before receipt
@@ -109,6 +112,7 @@ func (o collectorObservation) event(collector string, batch uuid.UUID, index int
 
 type collectorReportHealthCheck struct {
 	collectorObservation
+	PublicKey             string     `json:"public_key,omitempty"`
 	Address               string     `json:"address"`
 	Reachable             bool       `json:"reachable"`
 	ProbeSource           string     `json:"probe_source"`
@@ -124,21 +128,27 @@ type collectorReportHealthCheck struct {
 
 type collectorReportPeerEdge struct {
 	collectorObservation
-	FromAddress string `json:"from_address"`
-	ToAddress   string `json:"to_address"`
+	FromPublicKey string `json:"from_public_key,omitempty"`
+	ToPublicKey   string `json:"to_public_key,omitempty"`
+	FromAddress   string `json:"from_address"`
+	ToAddress     string `json:"to_address"`
 }
 
 // collectorReportResponse is the POST /internal/collectors/report response body: a count of
 // how many of each batch item were successfully applied, for the reporting collector's own
 // observability (see internal/remotestore, which logs these counts on a successful flush).
 type collectorReportResponse struct {
-	ConfirmedNodesApplied  int `json:"confirmed_nodes_applied"`
-	DiscoveredNodesApplied int `json:"discovered_nodes_applied"`
-	HealthChecksApplied    int `json:"health_checks_applied"`
-	PeerEdgesApplied       int `json:"peer_edges_applied"`
-	HealthChecksDuplicate  int `json:"health_checks_duplicate,omitempty"`
-	PeerEdgesDuplicate     int `json:"peer_edges_duplicate,omitempty"`
-	SelfIdentityTagged     int `json:"self_identity_tagged"`
+	ConfirmedNodesApplied   int `json:"confirmed_nodes_applied"`
+	DiscoveredNodesApplied  int `json:"discovered_nodes_applied"`
+	HealthChecksApplied     int `json:"health_checks_applied"`
+	PeerEdgesApplied        int `json:"peer_edges_applied"`
+	HealthChecksDuplicate   int `json:"health_checks_duplicate,omitempty"`
+	PeerEdgesDuplicate      int `json:"peer_edges_duplicate,omitempty"`
+	ConfirmedNodesRejected  int `json:"confirmed_nodes_rejected,omitempty"`
+	DiscoveredNodesRejected int `json:"discovered_nodes_rejected,omitempty"`
+	HealthChecksRejected    int `json:"health_checks_rejected,omitempty"`
+	PeerEdgesRejected       int `json:"peer_edges_rejected,omitempty"`
+	SelfIdentityTagged      int `json:"self_identity_tagged"`
 }
 
 // validCollectorReportDiscoverySources is the closed set of storage.DiscoverySource values a
@@ -218,6 +228,9 @@ func validateCollectorReportRequest(req collectorReportRequest) error {
 	}
 
 	for i, n := range req.ConfirmedNodes {
+		if n.ObservedAt != nil && n.ObservedAt.IsZero() {
+			return fmt.Errorf("confirmed_nodes[%d]: observed_at must be nonzero", i)
+		}
 		if n.Address == "" {
 			return fmt.Errorf("confirmed_nodes[%d]: address is required", i)
 		}
@@ -236,6 +249,9 @@ func validateCollectorReportRequest(req collectorReportRequest) error {
 	}
 
 	for i, n := range req.DiscoveredNodes {
+		if n.ObservedAt != nil && n.ObservedAt.IsZero() {
+			return fmt.Errorf("discovered_nodes[%d]: observed_at must be nonzero", i)
+		}
 		if n.Address == "" {
 			return fmt.Errorf("discovered_nodes[%d]: address is required", i)
 		}
@@ -247,6 +263,9 @@ func validateCollectorReportRequest(req collectorReportRequest) error {
 	for i, h := range req.HealthChecks {
 		if err := h.validate(); err != nil {
 			return fmt.Errorf("health_checks[%d]: %w", i, err)
+		}
+		if _, err := hex.DecodeString(h.PublicKey); err != nil {
+			return fmt.Errorf("health_checks[%d]: public_key is not valid hex: %w", i, err)
 		}
 		if h.Address == "" {
 			return fmt.Errorf("health_checks[%d]: address is required", i)
@@ -262,6 +281,12 @@ func validateCollectorReportRequest(req collectorReportRequest) error {
 	for i, e := range req.PeerEdges {
 		if err := e.validate(); err != nil {
 			return fmt.Errorf("peer_edges[%d]: %w", i, err)
+		}
+		if _, err := hex.DecodeString(e.FromPublicKey); err != nil {
+			return fmt.Errorf("peer_edges[%d]: from_public_key is not valid hex: %w", i, err)
+		}
+		if _, err := hex.DecodeString(e.ToPublicKey); err != nil {
+			return fmt.Errorf("peer_edges[%d]: to_public_key is not valid hex: %w", i, err)
 		}
 		if e.FromAddress == "" {
 			return fmt.Errorf("peer_edges[%d]: from_address is required", i)
@@ -353,72 +378,88 @@ func handleCollectorReport(store storage.Store) http.HandlerFunc {
 // otherwise buffer an arbitrarily large body in memory) rather than no cap at all.
 const maxCollectorReportBodyBytes = 32 << 20
 
-// reportNodeResolver resolves an address to the node.ID storage.Store assigned it, upserting a
-// placeholder (UpsertDiscoveredNode with DiscoverySourceP2P) the first time a given address is
-// seen within a single applyCollectorReport call, and caching that ID for every subsequent
-// reference to the same address later in the SAME request (e.g. a health check or peer edge
-// referencing an address already resolved by an earlier confirmed_nodes/discovered_nodes
-// entry) -- exactly one upsert call per distinct address per request, never a redundant one.
+// An address can change hands even within one batch. Keep the address-only
+// resolution for legacy senders, plus each explicitly confirmed association.
+// Do not turn an ambiguous or rejected reference into a measurement for
+// whichever owner currently has the address.
+type reportReference struct {
+	address, key string
+}
+
 type reportNodeResolver struct {
-	ctx        context.Context
-	store      storage.Store
-	addressIDs map[string]storage.Node
+	ctx      context.Context
+	store    storage.Store
+	ids      map[reportReference]uuid.UUID
+	rejected map[reportReference]bool
 }
 
 func newReportNodeResolver(ctx context.Context, store storage.Store) *reportNodeResolver {
-	return &reportNodeResolver{ctx: ctx, store: store, addressIDs: make(map[string]storage.Node)}
+	return &reportNodeResolver{ctx: ctx, store: store, ids: make(map[reportReference]uuid.UUID), rejected: make(map[reportReference]bool)}
 }
 
-// resolve returns the storage.Node for address, from this request's own cache if already
-// resolved, otherwise via UpsertDiscoveredNode (which is always safe to call even if address
-// turns out to already be confirmed elsewhere -- see UpsertDiscoveredNode's own doc comment:
-// it never downgrades an existing confirmed node, it only bumps last_seen/merges
-// discovery_source/tags).
-func (rr *reportNodeResolver) resolve(address string) (storage.Node, error) {
-	if n, ok := rr.addressIDs[address]; ok {
-		return n, nil
+var errUnconfirmedReference = errors.New("collector: unconfirmed address and key")
+
+func permanentReportConflict(err error) bool {
+	return errors.Is(err, storage.ErrOwnerConflict) || errors.Is(err, storage.ErrWalletTargetChanged) || errors.Is(err, errUnconfirmedReference)
+}
+
+func (rr *reportNodeResolver) upsert(address string, key []byte, observedAt *time.Time) error {
+	ref := reportReference{address, hex.EncodeToString(key)}
+	legacy := reportReference{address: address}
+	if rr.rejected[ref] {
+		return errUnconfirmedReference
 	}
-	n, err := rr.store.UpsertDiscoveredNode(rr.ctx, address, storage.DiscoverySourceP2P, nil, nil)
+	n, err := rr.store.UpsertReportedNode(rr.ctx, address, key, observedAt)
 	if err != nil {
-		return storage.Node{}, fmt.Errorf("resolve address %s: %w", address, err)
+		if permanentReportConflict(err) {
+			rr.rejected[ref] = true
+			rr.rejected[legacy] = true
+		}
+		return err
 	}
-	rr.addressIDs[address] = n
-	return n, nil
+	rr.ids[legacy] = n.ID
+	rr.ids[ref] = n.ID
+	return nil
 }
 
-// remember records that address already resolves to n, without issuing any storage call --
-// used right after a confirmed_nodes entry is applied via UpsertConfirmedNode, so a later
-// reference to that same address (health_checks/peer_edges) reuses n.ID instead of resolving
-// it again via UpsertDiscoveredNode.
-func (rr *reportNodeResolver) remember(address string, n storage.Node) {
-	rr.addressIDs[address] = n
+func (rr *reportNodeResolver) resolve(address, key string, observedAt *time.Time) (uuid.UUID, error) {
+	ref := reportReference{address, strings.ToLower(key)}
+	if rr.rejected[ref] {
+		return uuid.Nil, errUnconfirmedReference
+	}
+	if id, ok := rr.ids[ref]; ok {
+		return id, nil
+	}
+	if key == "" {
+		// Legacy or placeholder-only measurement. Resolve a previously
+		// unseen address using the clock of the original observation.
+		if err := rr.upsert(address, nil, observedAt); err != nil {
+			return uuid.Nil, err
+		}
+		return rr.ids[ref], nil
+	}
+	// A confirmation can precede this measurement in an earlier batch.
+	// A measurement (including a failed probe) cannot confirm a new key.
+	raw, err := hex.DecodeString(key)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	n, err := rr.store.GetReportedNode(rr.ctx, address, raw)
+	if errors.Is(err, storage.ErrNotFound) {
+		rr.rejected[ref] = true
+		return uuid.Nil, errUnconfirmedReference
+	}
+	if err != nil {
+		return uuid.Nil, err
+	}
+	rr.ids[ref] = n.ID
+	return n.ID, nil
 }
 
-// applyCollectorReport applies every item of a validated req via storage.Store, in this order:
-//
-//  1. ConfirmedNodes (UpsertConfirmedNode) -- remembered in resolver so later steps
-//     referencing the same address (HealthChecks/PeerEdges) don't issue a redundant upsert.
-//     discoverySource is ALWAYS forced to storage.DiscoverySourceP2P here, regardless of what
-//     cn.DiscoverySource claims -- see validCollectorReportDiscoverySources' doc comment /
-//     this repo's readiness-review follow-up, Fix 6(a), for why.
-//  2. DiscoveredNodes (UpsertDiscoveredNode), same remember-in-resolver treatment.
-//  3. SelfIdentity tagging (UpsertDiscoveredNode with tags={"role":"collector"}) -- applied
-//     AFTER 1/2 so that if a self-identity address happens to already have been resolved
-//     above (e.g. it was also reported as a confirmed node), tagging merges onto that same
-//     row rather than racing it; UpsertDiscoveredNode's tags-merge semantics (tags = tags ||
-//     $2) mean this never clobbers a pubkey/discovery_source set by an earlier step. This
-//     tagging is applied ONLY to addresses explicitly listed in req.SelfIdentity -- never to
-//     any address that merely happens to also appear in ConfirmedNodes/DiscoveredNodes/
-//     PeerEdges, per this endpoint's governing brief. It is FURTHER constrained (Fix 6(c)) to
-//     addresses in collector.SelfAddresses -- the operator-configured allowlist of this
-//     specific authenticated collector's own address(es) (see CollectorConfig's doc comment)
-//     -- any self_identity address not on that list is skipped and logged, not applied and
-//     not erroring the whole batch: self_identity tagging is a nice-to-have on top of an
-//     otherwise-valid report, not something a config mismatch should fail the entire report
-//     over.
-//  4. Health checks and edges resolve their addresses and atomically claim
-//     a receipt per authenticated collector, observation kind and event.
-//     A retry after partial success only inserts the missing measurements.
+// Confirmations and discoveries always use P2P provenance. Self tags are
+// separately allowlisted. Each measurement claims its own receipt. Permanent
+// identity conflicts are acknowledged as explicit rejections so later work
+// can drain. Returning an error on transient failures keeps the batch retryable.
 func applyCollectorReport(ctx context.Context, store storage.Store, req collectorReportRequest, collector collectorContext, batchID uuid.UUID) (collectorReportResponse, error) {
 	var resp collectorReportResponse
 	resolver := newReportNodeResolver(ctx, store)
@@ -438,20 +479,24 @@ func applyCollectorReport(ctx context.Context, store storage.Store, req collecto
 		// discoverySource is deliberately NOT storage.DiscoverySource(cn.DiscoverySource)
 		// -- see this function's doc comment / validCollectorReportDiscoverySources' doc
 		// comment for the Fix 6(a) trust-boundary rationale.
-		n, err := store.UpsertConfirmedNode(ctx, cn.Address, pubkey, storage.DiscoverySourceP2P)
-		if err != nil {
+		if err := resolver.upsert(cn.Address, pubkey, cn.ObservedAt); err != nil {
+			if permanentReportConflict(err) {
+				resp.ConfirmedNodesRejected++
+				continue
+			}
 			return collectorReportResponse{}, fmt.Errorf("confirmed_nodes: upsert %s: %w", cn.Address, err)
 		}
-		resolver.remember(cn.Address, n)
 		resp.ConfirmedNodesApplied++
 	}
 
 	for _, dn := range req.DiscoveredNodes {
-		n, err := store.UpsertDiscoveredNode(ctx, dn.Address, storage.DiscoverySourceP2P, nil, nil)
-		if err != nil {
+		if err := resolver.upsert(dn.Address, nil, dn.ObservedAt); err != nil {
+			if permanentReportConflict(err) {
+				resp.DiscoveredNodesRejected++
+				continue
+			}
 			return collectorReportResponse{}, fmt.Errorf("discovered_nodes: upsert %s: %w", dn.Address, err)
 		}
-		resolver.remember(dn.Address, n)
 		resp.DiscoveredNodesApplied++
 	}
 
@@ -473,14 +518,18 @@ func applyCollectorReport(ctx context.Context, store storage.Store, req collecto
 
 	seenNodes := make(map[uuid.UUID]bool)
 	for i, hc := range req.HealthChecks {
-		n, err := resolver.resolve(hc.Address)
+		nodeID, err := resolver.resolve(hc.Address, hc.PublicKey, hc.ObservedAt)
 		if err != nil {
+			if permanentReportConflict(err) {
+				resp.HealthChecksRejected++
+				continue
+			}
 			return collectorReportResponse{}, fmt.Errorf("health_checks: %w", err)
 		}
-		event := hc.event(collector.Name, batchID, i, seenNodes[n.ID])
-		seenNodes[n.ID] = true
+		event := hc.event(collector.Name, batchID, i, seenNodes[nodeID])
+		seenNodes[nodeID] = true
 		inserted, err := store.RecordReportedHealth(ctx, event, storage.HealthCheckInput{
-			NodeID:                n.ID,
+			NodeID:                nodeID,
 			Reachable:             hc.Reachable,
 			ProbeSource:           storage.ProbeSource(hc.ProbeSource),
 			Height:                hc.Height,
@@ -504,18 +553,26 @@ func applyCollectorReport(ctx context.Context, store storage.Store, req collecto
 
 	seenEdges := make(map[[2]uuid.UUID]bool)
 	for i, pe := range req.PeerEdges {
-		fromNode, err := resolver.resolve(pe.FromAddress)
+		fromID, err := resolver.resolve(pe.FromAddress, pe.FromPublicKey, pe.ObservedAt)
 		if err != nil {
+			if permanentReportConflict(err) {
+				resp.PeerEdgesRejected++
+				continue
+			}
 			return collectorReportResponse{}, fmt.Errorf("peer_edges: %w", err)
 		}
-		toNode, err := resolver.resolve(pe.ToAddress)
+		toID, err := resolver.resolve(pe.ToAddress, pe.ToPublicKey, pe.ObservedAt)
 		if err != nil {
+			if permanentReportConflict(err) {
+				resp.PeerEdgesRejected++
+				continue
+			}
 			return collectorReportResponse{}, fmt.Errorf("peer_edges: %w", err)
 		}
-		pair := [2]uuid.UUID{fromNode.ID, toNode.ID}
+		pair := [2]uuid.UUID{fromID, toID}
 		event := pe.event(collector.Name, batchID, i, seenEdges[pair])
 		seenEdges[pair] = true
-		inserted, err := store.RecordReportedEdge(ctx, event, fromNode.ID, toNode.ID)
+		inserted, err := store.RecordReportedEdge(ctx, event, fromID, toID)
 		if err != nil {
 			return collectorReportResponse{}, fmt.Errorf("peer_edges: record %s -> %s: %w", pe.FromAddress, pe.ToAddress, err)
 		}
@@ -526,5 +583,9 @@ func applyCollectorReport(ctx context.Context, store storage.Store, req collecto
 		}
 	}
 
+	if resp.ConfirmedNodesRejected+resp.DiscoveredNodesRejected+resp.HealthChecksRejected+resp.PeerEdgesRejected > 0 {
+		log.Printf("api: collector %q identity conflict or unconfirmed reference, rejected confirmations=%d discoveries=%d health=%d edges=%d",
+			collector.Name, resp.ConfirmedNodesRejected, resp.DiscoveredNodesRejected, resp.HealthChecksRejected, resp.PeerEdgesRejected)
+	}
 	return resp, nil
 }

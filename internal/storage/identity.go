@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -65,34 +66,56 @@ func (s *pgStore) identityTx(ctx context.Context, address string, key []byte, ap
 	}
 }
 
+func nodeAtAddress(ctx context.Context, tx pgx.Tx, address string) (uuid.UUID, error) {
+	id, _, err := addressAssociation(ctx, tx, address)
+	return id, err
+}
+
 // Prefer an unresolved placeholder for promotion. For reused addresses the
 // most recently observed association wins, with a stable tie breaker.
 // The primary-address fallback covers old rows without an alias and matches
 // case variants without changing stored addresses or imposing uniqueness.
-func nodeAtAddress(ctx context.Context, tx pgx.Tx, address string) (uuid.UUID, error) {
+func addressAssociation(ctx context.Context, tx pgx.Tx, address string) (uuid.UUID, time.Time, error) {
 	var id uuid.UUID
+	var seen time.Time
 	err := tx.QueryRow(ctx, `
-        SELECT n.id FROM node_addresses a JOIN nodes n ON n.id=a.node_id
+        SELECT n.id,a.last_seen FROM node_addresses a JOIN nodes n ON n.id=a.node_id
         WHERE a.address IN ($1,$2)
-        ORDER BY (n.public_key IS NULL) DESC,a.last_seen DESC,n.id LIMIT 1`, address, strings.ToLower(address)).Scan(&id)
+        ORDER BY (n.public_key IS NULL) DESC,a.last_seen DESC,n.id LIMIT 1`, address, strings.ToLower(address)).Scan(&id, &seen)
 	if errors.Is(err, pgx.ErrNoRows) {
 		predicate := "lower(address)=lower($1)"
 		if _, err := netip.ParseAddrPort(address); err == nil {
 			predicate = "address=$1"
 		}
-		err = tx.QueryRow(ctx, `SELECT id FROM nodes WHERE `+predicate+`
-            ORDER BY (public_key IS NULL) DESC,last_seen DESC,id LIMIT 1`, address).Scan(&id)
+		err = tx.QueryRow(ctx, `SELECT id,last_seen FROM nodes WHERE `+predicate+`
+            ORDER BY (public_key IS NULL) DESC,last_seen DESC,id LIMIT 1`, address).Scan(&id, &seen)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		return uuid.Nil, nil
+		return uuid.Nil, time.Time{}, nil
 	}
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("storage: lookup address: %w", err)
+		return uuid.Nil, time.Time{}, fmt.Errorf("storage: lookup address: %w", err)
 	}
-	return id, nil
+	return id, seen, nil
+}
+
+// UpsertReportedNode uses the same identity locks and approval rules as local
+// discovery and confirmation. Only the time of the sighting differs.
+func (s *pgStore) UpsertReportedNode(ctx context.Context, address string, publicKey []byte, observedAt *time.Time) (Node, error) {
+	if len(publicKey) == 0 {
+		return s.discoverNode(ctx, address, DiscoverySourceP2P, nil, nil, observedAt)
+	}
+	if address == "" {
+		return Node{}, errors.New("storage: address is required")
+	}
+	return s.confirmNode(ctx, address, publicKey, DiscoverySourceP2P, observedAt)
 }
 
 func (s *pgStore) UpsertDiscoveredNode(ctx context.Context, address string, source DiscoverySource, tags map[string]any, label *string) (Node, error) {
+	return s.discoverNode(ctx, address, source, tags, label, nil)
+}
+
+func (s *pgStore) discoverNode(ctx context.Context, address string, source DiscoverySource, tags map[string]any, label *string, observedAt *time.Time) (Node, error) {
 	if address == "" {
 		return Node{}, errors.New("storage: address is required")
 	}
@@ -100,21 +123,20 @@ func (s *pgStore) UpsertDiscoveredNode(ctx context.Context, address string, sour
 		return Node{}, errors.New("storage: discovery_source is required")
 	}
 	return s.identityTx(ctx, address, nil, func(tx pgx.Tx) (Node, error) {
-		return upsertDiscovered(ctx, tx, address, source, tags, label)
+		id, err := nodeAtAddress(ctx, tx, address)
+		if err != nil {
+			return Node{}, err
+		}
+		return writeDiscoveryAt(ctx, tx, id, address, source, tags, label, observedAt)
 	})
 }
 
-// upsertDiscovered also serves registration finalization, inside the
-// transaction that locks and approves the pending submission.
-func upsertDiscovered(ctx context.Context, tx pgx.Tx, address string, source DiscoverySource, tags map[string]any, label *string) (Node, error) {
-	id, err := nodeAtAddress(ctx, tx, address)
-	if err != nil {
-		return Node{}, err
-	}
-	return writeDiscovery(ctx, tx, id, address, source, tags, label)
+// Registration finalization has already locked and resolved the address.
+func writeDiscovery(ctx context.Context, tx pgx.Tx, id uuid.UUID, address string, source DiscoverySource, tags map[string]any, label *string) (Node, error) {
+	return writeDiscoveryAt(ctx, tx, id, address, source, tags, label, nil)
 }
 
-func writeDiscovery(ctx context.Context, tx pgx.Tx, id uuid.UUID, address string, source DiscoverySource, tags map[string]any, label *string) (Node, error) {
+func writeDiscoveryAt(ctx context.Context, tx pgx.Tx, id uuid.UUID, address string, source DiscoverySource, tags map[string]any, label *string, observedAt *time.Time) (Node, error) {
 	if tags == nil {
 		tags = map[string]any{}
 	}
@@ -124,13 +146,15 @@ func writeDiscovery(ctx context.Context, tx pgx.Tx, id uuid.UUID, address string
 	}
 	var row pgx.Row
 	if id == uuid.Nil {
-		row = tx.QueryRow(ctx, `INSERT INTO nodes (address,discovery_source,tags,label)
-            VALUES ($1,$2,$3,$4) RETURNING `+nodeColumns, address, source, raw, label)
+		row = tx.QueryRow(ctx, `INSERT INTO nodes (address,discovery_source,tags,label,first_seen,last_seen)
+            VALUES ($1,$2,$3,$4,LEAST($5::timestamptz,statement_timestamp()),LEAST($5::timestamptz,statement_timestamp()))
+            RETURNING `+nodeColumns, address, source, raw, label, observedAt)
 	} else {
 		row = tx.QueryRow(ctx, `UPDATE nodes SET
             discovery_source=CASE WHEN discovery_source=$1 THEN discovery_source ELSE 'both' END,
-            tags=tags||$2, label=COALESCE($3,label), last_seen=GREATEST(last_seen,statement_timestamp())
-            WHERE id=$4 RETURNING `+nodeColumns, source, raw, label, id)
+            tags=tags||$2, label=COALESCE($3,label),
+            last_seen=GREATEST(last_seen,LEAST($5::timestamptz,statement_timestamp()))
+            WHERE id=$4 RETURNING `+nodeColumns, source, raw, label, id, observedAt)
 	}
 	node, err := scanNode(row)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -139,7 +163,7 @@ func writeDiscovery(ctx context.Context, tx pgx.Tx, id uuid.UUID, address string
 	if err != nil {
 		return Node{}, fmt.Errorf("storage: upsert discovery: %w", err)
 	}
-	if err := ensureNodeAddress(ctx, tx, node.ID, address); err != nil {
+	if err := ensureNodeAddress(ctx, tx, node.ID, address, observedAt); err != nil {
 		return Node{}, err
 	}
 	return node, nil
@@ -152,14 +176,14 @@ func (s *pgStore) UpsertConfirmedNode(ctx context.Context, address string, key [
 	if address == "" {
 		return Node{}, errors.New("storage: address is required")
 	}
-	return s.confirmNode(ctx, address, key, source)
+	return s.confirmNode(ctx, address, key, source, nil)
 }
 
 func (s *pgStore) UpsertConfirmedNodeByPubKey(ctx context.Context, key []byte, source DiscoverySource) (Node, error) {
-	return s.confirmNode(ctx, "", key, source)
+	return s.confirmNode(ctx, "", key, source, nil)
 }
 
-func (s *pgStore) confirmNode(ctx context.Context, address string, key []byte, source DiscoverySource) (Node, error) {
+func (s *pgStore) confirmNode(ctx context.Context, address string, key []byte, source DiscoverySource, observedAt *time.Time) (Node, error) {
 	if len(key) == 0 {
 		return Node{}, errors.New("storage: public_key is required")
 	}
@@ -168,9 +192,10 @@ func (s *pgStore) confirmNode(ctx context.Context, address string, key []byte, s
 	}
 	return s.identityTx(ctx, address, key, func(tx pgx.Tx) (Node, error) {
 		var addrID uuid.UUID
+		var addrSeen time.Time
 		if address != "" {
 			var err error
-			addrID, err = nodeAtAddress(ctx, tx, address)
+			addrID, addrSeen, err = addressAssociation(ctx, tx, address)
 			if err != nil {
 				return Node{}, err
 			}
@@ -203,7 +228,11 @@ func (s *pgStore) confirmNode(ctx context.Context, address string, key []byte, s
 		if addrID != uuid.Nil && atAddr.ID == uuid.Nil {
 			return Node{}, errIdentityChanged
 		}
-		placeholder := atAddr.ID != uuid.Nil && atAddr.PublicKey == nil
+		// A registration or discovery may postdate this buffered confirmation.
+		// Keep the historical association without transferring the newer
+		// placeholder's owner, approvals or observations to the old key.
+		placeholder := atAddr.ID != uuid.Nil && atAddr.PublicKey == nil &&
+			(observedAt == nil || (!observedAt.Before(addrSeen) && !observedAt.Before(atAddr.LastSeen)))
 		id := known.ID
 		switch {
 		case id != uuid.Nil && placeholder:
@@ -215,14 +244,14 @@ func (s *pgStore) confirmNode(ctx context.Context, address string, key []byte, s
 			}
 			fallthrough
 		case id != uuid.Nil:
-			if err := bumpNodeSeen(ctx, tx, id, source); err != nil {
+			if err := bumpNodeSeen(ctx, tx, id, source, observedAt); err != nil {
 				return Node{}, err
 			}
 		case placeholder:
 			tag, err := tx.Exec(ctx, `UPDATE nodes SET public_key=$1,
                 discovery_source=CASE WHEN discovery_source=$2 THEN discovery_source ELSE 'both' END,
-                last_seen=GREATEST(last_seen,statement_timestamp())
-                WHERE id=$3 AND public_key IS NULL`, key, source, addrID)
+                last_seen=GREATEST(last_seen,LEAST($4::timestamptz,statement_timestamp()))
+                WHERE id=$3 AND public_key IS NULL`, key, source, addrID, observedAt)
 			if err != nil {
 				return Node{}, fmt.Errorf("storage: promote placeholder: %w", err)
 			}
@@ -231,13 +260,14 @@ func (s *pgStore) confirmNode(ctx context.Context, address string, key []byte, s
 			}
 			id = addrID
 		default:
-			if err := tx.QueryRow(ctx, `INSERT INTO nodes (address,public_key,discovery_source)
-                VALUES ($1,$2,$3) RETURNING id`, address, key, source).Scan(&id); err != nil {
+			if err := tx.QueryRow(ctx, `INSERT INTO nodes (address,public_key,discovery_source,first_seen,last_seen)
+                VALUES ($1,$2,$3,LEAST($4::timestamptz,statement_timestamp()),LEAST($4::timestamptz,statement_timestamp()))
+                RETURNING id`, address, key, source, observedAt).Scan(&id); err != nil {
 				return Node{}, fmt.Errorf("storage: insert confirmed node: %w", err)
 			}
 		}
 		if address != "" {
-			if err := ensureNodeAddress(ctx, tx, id, address); err != nil {
+			if err := ensureNodeAddress(ctx, tx, id, address, observedAt); err != nil {
 				return Node{}, err
 			}
 		}
