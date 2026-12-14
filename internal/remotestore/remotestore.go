@@ -19,15 +19,18 @@
 // wire response, api.PublicSeedCandidate, does not carry a Tags field at all, and
 // DiscoverySource is synthesized as storage.DiscoverySourceBoth for every cached entry) --
 // see refreshCache's doc comment for the full accounting of what's approximated and why this
-// is an acceptable tradeoff given this store's minimal, address-keyed wire contract.
+// is an acceptable tradeoff given this store's minimal wire contract.
 //
 // # Writes
 //
 // UpsertDiscoveredNode/UpsertConfirmedNode/RecordHealthCheck/RecordPeerEdgeObservation buffer
 // their input in memory and flush it to the central POST /internal/collectors/report route on
 // a timer (default 60s, see Config.FlushInterval) or once the buffer reaches
-// Config.FlushBatchSize records, whichever comes first. Each health check and
-// peer edge carries a distinct event ID and the time observed at the satellite.
+// Config.FlushBatchSize records, whichever comes first. Each record carries
+// the time observed at the satellite. Health checks and peer edges also carry
+// distinct event IDs and any public keys known when queued. An acknowledged
+// batch leaves the queue, including records the API permanently rejected.
+// DeliveryStats counts those rejections separately from local refusals.
 // Failed requests remain in memory for retry, including their original event
 // metadata. The queue has count, encoded byte and age limits. Full queues
 // reject new writes before changing local state. Expiry and shutdown can
@@ -35,19 +38,12 @@
 //
 // # Node identity
 //
-// This satellite has no central node IDs of its own -- every write it reports is keyed by
-// address, and the central handler resolves address -> its own authoritative node ID
-// server-side (see internal/api/collector_report.go). Locally, though, storage.Store's own
-// method signatures (RecordHealthCheck/RecordPeerEdgeObservation) take a uuid.UUID, not an
-// address -- so this Store still needs SOME uuid.UUID to hand back from
-// UpsertDiscoveredNode/UpsertConfirmedNode for the caller (internal/collector's Poll/Discover
-// loops) to pass back into those calls later. For an address that's already appeared in a
-// GET /nodes/seed_list refresh, that ID is the real, central-authoritative one (SeedCandidate's
-// own node_id). For an address this satellite is the first to see locally (not yet reflected in
-// any seed_list refresh), a synthetic, per-address-deterministic ID is generated instead (see
-// deterministicNodeID) purely so repeated local UpsertDiscoveredNode/UpsertConfirmedNode calls
-// for the same address are self-consistent within this process — it is NEVER sent over the
-// wire. Outbound reports identify nodes by address. Event UUIDs identify observations only.
+// The central handler resolves addresses and known public keys to its own
+// authoritative node IDs (see internal/api/collector_report.go). The scanner
+// uses node IDs from GET /nodes/seed_list when available. It issues synthetic
+// IDs for local discoveries, distinguishing confirmed keys that share an
+// address. A subsequent seed refresh can reconcile those handles with central
+// IDs. Reports omit local node IDs. Event UUIDs identify observations only.
 package remotestore
 
 import (
@@ -197,6 +193,7 @@ type Store struct {
 	inFlight                     int // in the current HTTP request only
 	pendingBytes                 int
 	rejected, expired, abandoned uint64
+	centralRejected              uint64
 	retry                        batchCounts // exact prefix to retry before newer records
 
 	// flushTrigger is signaled (non-blocking, buffered 1) by maybeSignalFlushLocked once the

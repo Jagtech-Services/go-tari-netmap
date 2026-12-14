@@ -29,8 +29,7 @@ type queueItem interface{ queueInfo() queued }
 // admitLocked reserves capacity for one record. Callers append the record
 // under the same lock without any further fallible operation. Count encoded
 // JSON (including escaped strings), excluding the fixed request envelope.
-func (s *Store) admitLocked(record any) (queued, error) {
-	now := time.Now()
+func (s *Store) admitLocked(record any, now time.Time) (queued, error) {
 	if s.flushing == 0 {
 		s.expireLocked(now, s.pendingCountsLocked())
 	}
@@ -122,7 +121,8 @@ func (s *Store) oldestLocked() time.Time {
 }
 
 // DeliveryStats is a point-in-time view. Pending includes InFlight. Rejected
-// counts capacity refusals, Expired and Abandoned count accepted records
+// counts capacity refusals. CentralRejected counts permanent rejections
+// acknowledged by the API. Expired and Abandoned count accepted records
 // discarded by age or during shutdown. A lost acknowledgement cannot tell
 // the satellite whether central storage had already committed a record.
 type DeliveryStats struct {
@@ -130,6 +130,7 @@ type DeliveryStats struct {
 	OldestAge                       time.Duration
 	LastSuccess, LastSeedRefresh    time.Time
 	Rejected, Expired, Abandoned    uint64
+	CentralRejected                 uint64
 }
 
 func (s *Store) DeliveryStats() DeliveryStats {
@@ -144,5 +145,6 @@ func (s *Store) DeliveryStats() DeliveryStats {
 		Pending: s.pendingCountsLocked().total(), PendingBytes: s.pendingBytes, InFlight: s.inFlight,
 		OldestAge: age, LastSuccess: s.lastFlushSuccess, LastSeedRefresh: s.seeds.refreshed,
 		Rejected: s.rejected, Expired: s.expired, Abandoned: s.abandoned,
+		CentralRejected: s.centralRejected,
 	}
 }

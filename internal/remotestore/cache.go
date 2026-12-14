@@ -42,7 +42,7 @@ type seedSnapshot struct {
 
 	// Keep the previous generation's withdrawn handles for in-flight
 	// probes only. They never appear in publication or discovery lookups.
-	withdrawn map[uuid.UUID]string
+	withdrawn map[uuid.UUID]reportTarget
 }
 
 func (v seedSnapshot) fresh(maxAge time.Duration) bool {
@@ -163,13 +163,13 @@ func (s *Store) refreshCache(ctx context.Context) error {
 	}
 	// A withdrawn source-only node no longer belongs to the scanner. A
 	// locally observed peer keeps its history independently of publication.
-	next.withdrawn = make(map[uuid.UUID]string)
+	next.withdrawn = make(map[uuid.UUID]reportTarget)
 	for id := range s.seeds.nodes {
 		tn := s.nodes[id]
 		if next.nodes[id] == nil && tn != nil && !tn.local {
 			delete(s.nodes, id)
 			delete(s.idByKey, string(tn.node.PublicKey))
-			next.withdrawn[id] = s.addressByID[id]
+			next.withdrawn[id] = reportTarget{s.addressByID[id], hex.EncodeToString(tn.node.PublicKey)}
 			delete(s.addressByID, id)
 		}
 	}
