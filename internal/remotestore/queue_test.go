@@ -91,13 +91,16 @@ func TestCapacityIncludesInFlightAndRejectsBeforeChangingState(t *testing.T) {
 func TestQueueEncodedByteLimitAndInvalidRecord(t *testing.T) {
 	cfg := testConfig("https://central.example")
 	addr := "example<&>:1"
-	buf, _ := json.Marshal(reportWireDiscoveredNode{Address: addr})
+	// RFC3339Nano omits trailing zeroes. Allow six fractional digits at
+	// admission, then check the exact serialized size of the queued record.
+	buf, _ := json.Marshal(reportWireDiscoveredNode{Address: addr, ObservedAt: time.UnixMicro(1).UTC()})
 	cfg.MaxPendingBytes = len(buf)
 	s := mustNewStore(t, cfg)
 	n, err := s.UpsertDiscoveredNode(t.Context(), addr, storage.DiscoverySourceP2P, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	buf, _ = json.Marshal(s.pendingDiscovered[0])
 	if _, err := s.UpsertDiscoveredNode(t.Context(), "a", storage.DiscoverySourceP2P, nil, nil); !errors.Is(err, ErrQueueFull) {
 		t.Errorf("accepted record over byte cap: %v", err)
 	}

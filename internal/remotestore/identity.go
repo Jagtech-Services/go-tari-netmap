@@ -1,6 +1,7 @@
 package remotestore
 
 import (
+	"encoding/hex"
 	"maps"
 	"slices"
 	"time"
@@ -69,12 +70,23 @@ func (s *Store) canonicalLocked(id uuid.UUID) uuid.UUID {
 	return id
 }
 
-func (s *Store) reportAddressLocked(id uuid.UUID) (string, bool) {
-	if address, ok := s.addressByID[id]; ok {
-		return address, true
+type reportTarget struct {
+	address, publicKey string
+}
+
+// Preserve the address issued with a probe's original handle. Resolve the
+// key by identity, never by address, since different keys can share a socket.
+func (s *Store) reportTargetLocked(id uuid.UUID) (reportTarget, bool) {
+	canonical := s.canonicalLocked(id)
+	target, ok := s.seeds.withdrawn[canonical]
+	if tn := s.nodes[canonical]; tn != nil {
+		target = reportTarget{tn.node.Address, hex.EncodeToString(tn.node.PublicKey)}
+		ok = true
 	}
-	address, ok := s.seeds.withdrawn[id]
-	return address, ok
+	if address, known := s.addressByID[id]; known {
+		target.address = address
+	}
+	return target, ok
 }
 
 // Keep all historical aliases in the scanner, including a confirmed address

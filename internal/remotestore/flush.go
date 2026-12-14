@@ -29,14 +29,16 @@ type reportWireRequest struct {
 
 type reportWireConfirmedNode struct {
 	queued
-	Address         string `json:"address"`
-	PublicKey       string `json:"public_key"`
-	DiscoverySource string `json:"discovery_source"`
+	Address         string    `json:"address"`
+	PublicKey       string    `json:"public_key"`
+	DiscoverySource string    `json:"discovery_source"`
+	ObservedAt      time.Time `json:"observed_at"`
 }
 
 type reportWireDiscoveredNode struct {
 	queued
-	Address string `json:"address"`
+	Address    string    `json:"address"`
+	ObservedAt time.Time `json:"observed_at"`
 }
 
 // observation identifies a measurement independently of its payload, the node
@@ -50,6 +52,7 @@ type reportWireHealthCheck struct {
 	queued
 	observation
 	Address               string     `json:"address"`
+	PublicKey             string     `json:"public_key,omitempty"`
 	Reachable             bool       `json:"reachable"`
 	ProbeSource           string     `json:"probe_source"`
 	Height                *int64     `json:"height,omitempty"`
@@ -65,16 +68,26 @@ type reportWireHealthCheck struct {
 type reportWirePeerEdge struct {
 	queued
 	observation
-	FromAddress string `json:"from_address"`
-	ToAddress   string `json:"to_address"`
+	FromAddress   string `json:"from_address"`
+	ToAddress     string `json:"to_address"`
+	FromPublicKey string `json:"from_public_key,omitempty"`
+	ToPublicKey   string `json:"to_public_key,omitempty"`
 }
 
 type reportWireResponse struct {
-	ConfirmedNodesApplied  int `json:"confirmed_nodes_applied"`
-	DiscoveredNodesApplied int `json:"discovered_nodes_applied"`
-	HealthChecksApplied    int `json:"health_checks_applied"`
-	PeerEdgesApplied       int `json:"peer_edges_applied"`
-	SelfIdentityTagged     int `json:"self_identity_tagged"`
+	ConfirmedNodesApplied   int `json:"confirmed_nodes_applied"`
+	DiscoveredNodesApplied  int `json:"discovered_nodes_applied"`
+	HealthChecksApplied     int `json:"health_checks_applied"`
+	PeerEdgesApplied        int `json:"peer_edges_applied"`
+	SelfIdentityTagged      int `json:"self_identity_tagged"`
+	ConfirmedNodesRejected  int `json:"confirmed_nodes_rejected"`
+	DiscoveredNodesRejected int `json:"discovered_nodes_rejected"`
+	HealthChecksRejected    int `json:"health_checks_rejected"`
+	PeerEdgesRejected       int `json:"peer_edges_rejected"`
+}
+
+func (r reportWireResponse) rejectedRecords() int {
+	return r.ConfirmedNodesRejected + r.DiscoveredNodesRejected + r.HealthChecksRejected + r.PeerEdgesRejected
 }
 
 // batchCounts describes a prefix of each of the four queues. Remembering only
@@ -172,6 +185,9 @@ func (s *Store) flush(ctx context.Context, closing bool) error {
 			s.retry = batch
 			s.flushing = 0
 		} else {
+			// An acknowledged conflict is permanent. Preserve its count but
+			// drain the whole prefix, including independent successful records.
+			s.centralRejected += uint64(resp.rejectedRecords())
 			s.retry = batchCounts{}
 			s.discardLocked(batch)
 			remaining = remaining.minus(batch)
@@ -184,6 +200,10 @@ func (s *Store) flush(ctx context.Context, closing bool) error {
 		}
 		if err != nil {
 			return err
+		}
+		if resp.rejectedRecords() > 0 {
+			s.logf("remotestore: central rejected report records (collector=%s): confirmed_nodes_rejected=%d discovered_nodes_rejected=%d health_checks_rejected=%d peer_edges_rejected=%d",
+				s.cfg.CollectorName, resp.ConfirmedNodesRejected, resp.DiscoveredNodesRejected, resp.HealthChecksRejected, resp.PeerEdgesRejected)
 		}
 
 		s.logf("remotestore: flushed report batch (collector=%s): confirmed_nodes=%d discovered_nodes=%d health_checks=%d peer_edges=%d self_identity_tagged=%d",
@@ -223,6 +243,12 @@ func (s *Store) postReport(ctx context.Context, req reportWireRequest) (reportWi
 	var out reportWireResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return reportWireResponse{}, errRemoteStore("decode report response: %w", err)
+	}
+	if out.ConfirmedNodesRejected < 0 || out.ConfirmedNodesRejected > len(req.ConfirmedNodes) ||
+		out.DiscoveredNodesRejected < 0 || out.DiscoveredNodesRejected > len(req.DiscoveredNodes) ||
+		out.HealthChecksRejected < 0 || out.HealthChecksRejected > len(req.HealthChecks) ||
+		out.PeerEdgesRejected < 0 || out.PeerEdgesRejected > len(req.PeerEdges) {
+		return reportWireResponse{}, errRemoteStore("invalid rejection counts in report response")
 	}
 	return out, nil
 }

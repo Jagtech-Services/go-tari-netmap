@@ -150,10 +150,10 @@ func TestSeedPromotionConsolidatesSyntheticIDsAndRecentProbeHistory(t *testing.T
 	if err := s.RecordPeerEdgeObservation(ctx, b.ID, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if h := s.pendingHealth[3]; h.Address != "a:1" {
+	if h := s.pendingHealth[3]; h.Address != "a:1" || h.PublicKey != "aa" {
 		t.Errorf("in-flight probe misattributed: %+v", h)
 	}
-	if e := s.pendingEdges[0]; e.FromAddress != "historical:2" || e.ToAddress != "a:1" {
+	if e := s.pendingEdges[0]; e.FromAddress != "historical:2" || e.ToAddress != "a:1" || e.FromPublicKey != "aa" || e.ToPublicKey != "aa" {
 		t.Errorf("in-flight edge misattributed: %+v", e)
 	}
 	if nodes, _ := s.ListNodes(ctx, storage.NodeFilter{}); len(nodes) != 1 || nodes[0].ID != real.NodeID || nodes[0].Tags["owner"] != "ops" ||
@@ -225,7 +225,7 @@ func TestWithdrawnSeedCanFinishProbeWithoutReenteringDiscovery(t *testing.T) {
 	if count, _ := s.CountNodes(ctx, storage.NodeFilter{}); count != 0 || len(eligible(t, s.SeedSnapshot())) != 0 {
 		t.Fatal("in-flight completion revived a withdrawn seed")
 	}
-	if len(s.pendingHealth) != 1 || s.pendingHealth[0].Address != "a:1" {
+	if len(s.pendingHealth) != 1 || s.pendingHealth[0].Address != "a:1" || s.pendingHealth[0].PublicKey != "aa" {
 		t.Errorf("lost prior probe target: %+v", s.pendingHealth)
 	}
 	n, err := s.UpsertDiscoveredNode(ctx, "a:1", storage.DiscoverySourceP2P, nil, nil)
@@ -233,7 +233,7 @@ func TestWithdrawnSeedCanFinishProbeWithoutReenteringDiscovery(t *testing.T) {
 		t.Errorf("stale alias resolved to withdrawn seed: %+v %v", n, err)
 	}
 	seedFixture(t, s)
-	if _, ok := s.reportAddressLocked(a.NodeID); ok {
+	if _, ok := s.reportTargetLocked(a.NodeID); ok {
 		t.Error("withdrawn handle retained indefinitely")
 	}
 }
@@ -271,7 +271,7 @@ func TestLocalConfirmationMergesAliasAndKeepsCapturedAddresses(t *testing.T) {
 			t.Errorf("merged result %d is out of order: %+v", i, check)
 		}
 	}
-	if s.pendingHealth[1].Address != "b:2" {
+	if s.pendingHealth[1].Address != "b:2" || s.pendingHealth[1].PublicKey != "" {
 		t.Error("promotion changed a previously captured report")
 	}
 }

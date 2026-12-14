@@ -28,7 +28,7 @@ func (e deliveryEndpoint) RoundTrip(r *http.Request) (*http.Response, error) {
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
 		}
-		body = `{"confirmed_nodes_applied":1}`
+		body = `{"confirmed_nodes_rejected":1}`
 	}
 	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
@@ -80,7 +80,7 @@ func TestDeliveryMetricsReadLiveQueueAndResponderUsesCentralAliases(t *testing.T
 		}
 	}
 	check("report_pending_records 1", "report_in_flight_records 1", "report_rejected_records_total 1",
-		"report_last_successful_flush_timestamp_seconds 0",
+		"report_last_successful_flush_timestamp_seconds 0", "report_central_rejected_records_total 0",
 		`report_discarded_records_total{reason="expired"} 0`, `report_discarded_records_total{reason="shutdown"} 0`)
 	for _, name := range []string{"report_pending_bytes", "report_oldest_pending_age_seconds", "seed_last_successful_refresh_timestamp_seconds"} {
 		prefix := "\nnetmap_mainnet_p2p_responder_" + name + " "
@@ -94,5 +94,6 @@ func TestDeliveryMetricsReadLiveQueueAndResponderUsesCentralAliases(t *testing.T
 		time.Sleep(time.Millisecond)
 	}
 	exposition = scrapeRegistry(t, m.registry)
-	check("report_pending_records 0", "report_pending_bytes 0", "report_in_flight_records 0", "report_oldest_pending_age_seconds 0")
+	check("report_pending_records 0", "report_pending_bytes 0", "report_in_flight_records 0", "report_oldest_pending_age_seconds 0",
+		"report_central_rejected_records_total 1", "report_rejected_records_total 1")
 }

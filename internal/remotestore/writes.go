@@ -10,15 +10,19 @@ import (
 	"github.com/Jagtech-Services/go-tari-netmap/internal/storage"
 )
 
-// newObservation stamps a single measurement at enqueue, independent of its
-// eventual report boundaries. Go marshals this UTC time as RFC3339Nano. Keep
-// PostgreSQL's microsecond precision even before the first send.
-func newObservation() (observation, error) {
+// Stamp records before sizing them. Go marshals this UTC time as RFC3339Nano,
+// with the same microsecond precision as PostgreSQL. Keep the monotonic local
+// time separately for queue expiry.
+func observedAt(now time.Time) time.Time {
+	return now.UTC().Truncate(time.Microsecond)
+}
+
+func newObservation(now time.Time) (observation, error) {
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return observation{}, errRemoteStore("generate observation ID: %w", err)
 	}
-	return observation{EventID: id, ObservedAt: time.Now().UTC().Truncate(time.Microsecond)}, nil
+	return observation{EventID: id, ObservedAt: observedAt(now)}, nil
 }
 
 // Freeze optional scalar values so the caller can reuse its input after enqueue.
@@ -78,8 +82,9 @@ func (s *Store) UpsertDiscoveredNode(ctx context.Context, address string, discov
 		return storage.Node{}, err
 	}
 
-	record := reportWireDiscoveredNode{Address: address}
-	q, err := s.admitLocked(record)
+	now := time.Now()
+	record := reportWireDiscoveredNode{Address: address, ObservedAt: observedAt(now)}
+	q, err := s.admitLocked(record, now)
 	if err != nil {
 		return storage.Node{}, err
 	}
@@ -136,10 +141,12 @@ func (s *Store) UpsertConfirmedNode(ctx context.Context, address string, publicK
 		return storage.Node{}, err
 	}
 
+	now := time.Now()
 	record := reportWireConfirmedNode{
 		Address: address, PublicKey: hex.EncodeToString(publicKey), DiscoverySource: string(discoverySource),
+		ObservedAt: observedAt(now),
 	}
-	q, err := s.admitLocked(record)
+	q, err := s.admitLocked(record, now)
 	if err != nil {
 		return storage.Node{}, err
 	}
@@ -162,13 +169,8 @@ func (s *Store) UpsertConfirmedNode(ctx context.Context, address string, publicK
 	return copyNode(tn.node), nil
 }
 
-// RecordHealthCheck implements storage.Store. in.NodeID must be an ID this Store has
-// previously returned (from UpsertDiscoveredNode/UpsertConfirmedNode, or from a node in the
-// cache populated by refreshCache) -- this store has no other way to resolve a NodeID back to
-// an address, since its own local storage is entirely address-keyed underneath. A NodeID this
-// store has never seen is an error, not a silently-dropped no-op: it almost certainly
-// indicates a caller bug (recording a health check against a node this store never told it
-// about).
+// RecordHealthCheck snapshots the address and any known key for an ID this
+// store has returned. An unresolvable ID indicates a caller error.
 func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInput) error {
 	if in.ProbeSource == "" {
 		return errRemoteStore("probe_source is required")
@@ -183,18 +185,20 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 		return err
 	}
 
-	address, ok := s.reportAddressLocked(in.NodeID)
+	target, ok := s.reportTargetLocked(in.NodeID)
 	if !ok {
 		return errRemoteStore("record health check: unknown node id %s (never resolved by this store instance)", in.NodeID)
 	}
 
-	event, err := newObservation()
+	now := time.Now()
+	event, err := newObservation(now)
 	if err != nil {
 		return err
 	}
 	record := reportWireHealthCheck{
 		observation:           event,
-		Address:               address,
+		Address:               target.address,
+		PublicKey:             target.publicKey,
 		Reachable:             in.Reachable,
 		ProbeSource:           string(in.ProbeSource),
 		Height:                snapshotValue(in.Height),
@@ -206,7 +210,7 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 		Sha3xHashrate:         snapshotValue(in.Sha3xHashrate),
 		PeerIdentityUpdatedAt: snapshotValue(in.PeerIdentityUpdatedAt),
 	}
-	q, err := s.admitLocked(record)
+	q, err := s.admitLocked(record, now)
 	if err != nil {
 		return err
 	}
@@ -215,8 +219,8 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 		tn.local = true
 		tn.hasHealthChecks = true
 		tn.node.LastSeen = event.ObservedAt
-		if _, known := s.idByAddress[address]; !known {
-			s.idByAddress[address] = tn.node.ID
+		if _, known := s.idByAddress[target.address]; !known {
+			s.idByAddress[target.address] = tn.node.ID
 		}
 		s.probeSequence++
 		tn.rememberProbe(probeResult{event, in.ProbeSource, in.Reachable, s.probeSequence})
@@ -226,9 +230,7 @@ func (s *Store) RecordHealthCheck(ctx context.Context, in storage.HealthCheckInp
 	return nil
 }
 
-// RecordPeerEdgeObservation implements storage.Store, resolving both fromNodeID/toNodeID back
-// to addresses (see RecordHealthCheck's doc comment for why an unresolvable ID is an error,
-// not a silent no-op) and buffering a peer_edges entry for the next flush.
+// RecordPeerEdgeObservation snapshots both endpoints for the next flush.
 //
 // The satellite generates its own event identity for each local observation.
 // Only the receiving API assigns collector attribution, so caller metadata is ignored.
@@ -242,21 +244,25 @@ func (s *Store) RecordPeerEdgeObservation(ctx context.Context, fromNodeID, toNod
 		return err
 	}
 
-	fromAddr, ok := s.reportAddressLocked(fromNodeID)
+	from, ok := s.reportTargetLocked(fromNodeID)
 	if !ok {
 		return errRemoteStore("record peer edge: unknown from-node id %s (never resolved by this store instance)", fromNodeID)
 	}
-	toAddr, ok := s.reportAddressLocked(toNodeID)
+	to, ok := s.reportTargetLocked(toNodeID)
 	if !ok {
 		return errRemoteStore("record peer edge: unknown to-node id %s (never resolved by this store instance)", toNodeID)
 	}
 
-	event, err := newObservation()
+	now := time.Now()
+	event, err := newObservation(now)
 	if err != nil {
 		return err
 	}
-	record := reportWirePeerEdge{observation: event, FromAddress: fromAddr, ToAddress: toAddr}
-	q, err := s.admitLocked(record)
+	record := reportWirePeerEdge{
+		observation: event, FromAddress: from.address, ToAddress: to.address,
+		FromPublicKey: from.publicKey, ToPublicKey: to.publicKey,
+	}
+	q, err := s.admitLocked(record, now)
 	if err != nil {
 		return err
 	}

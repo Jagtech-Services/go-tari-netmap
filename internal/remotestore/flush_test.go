@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -51,8 +52,12 @@ func TestObservationWireFormatAndLegacyCompatibility(t *testing.T) {
 		return nil
 	})
 	s := mustNewStore(t, cfg)
+	before := time.Now().UTC().Truncate(time.Microsecond)
 	a := enqueueNode(t, s, "198.51.100.10:18189")
 	b := enqueueNode(t, s, "198.51.100.11:18189")
+	if _, err := s.UpsertDiscoveredNode(t.Context(), "198.51.100.12:18189", storage.DiscoverySourceP2P, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	height, tip, version, latency := int64(42), int64(43), "v1", 17
 	rxt, c29, sha := 1.1, 2.2, 3.3
@@ -62,7 +67,6 @@ func TestObservationWireFormatAndLegacyCompatibility(t *testing.T) {
 		Height: &height, ChainTipHeight: &tip, Version: &version, LatencyMS: &latency,
 		RxtHashrate: &rxt, C29Hashrate: &c29, Sha3xHashrate: &sha, PeerIdentityUpdatedAt: &signed,
 	}
-	before := time.Now().UTC().Truncate(time.Microsecond)
 	for range 2 {
 		if err := s.RecordHealthCheck(t.Context(), in); err != nil {
 			t.Fatal(err)
@@ -87,6 +91,14 @@ func TestObservationWireFormatAndLegacyCompatibility(t *testing.T) {
 
 	// The older handler uses json.Unmarshal into a struct with no event fields.
 	var legacy struct {
+		Confirmed []struct {
+			Address         string `json:"address"`
+			PublicKey       string `json:"public_key"`
+			DiscoverySource string `json:"discovery_source"`
+		} `json:"confirmed_nodes"`
+		Discovered []struct {
+			Address string `json:"address"`
+		} `json:"discovered_nodes"`
 		Health []struct {
 			Address     string `json:"address"`
 			ProbeSource string `json:"probe_source"`
@@ -100,7 +112,10 @@ func TestObservationWireFormatAndLegacyCompatibility(t *testing.T) {
 	if err := json.Unmarshal(raw, &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if len(legacy.Health) != 3 || legacy.Health[0].ProbeSource != "p2p" || !legacy.Health[0].Reachable ||
+	if len(legacy.Confirmed) != 2 || legacy.Confirmed[0].Address != "198.51.100.10:18189" ||
+		legacy.Confirmed[0].PublicKey == "" || legacy.Confirmed[0].DiscoverySource != "p2p_discovered" ||
+		len(legacy.Discovered) != 1 || legacy.Discovered[0].Address != "198.51.100.12:18189" ||
+		len(legacy.Health) != 3 || legacy.Health[0].ProbeSource != "p2p" || !legacy.Health[0].Reachable ||
 		legacy.Health[2].ProbeSource != "grpc" || legacy.Health[2].Reachable || len(legacy.Edges) != 2 ||
 		legacy.Edges[0].From != legacy.Health[0].Address || legacy.Edges[0].To != "198.51.100.11:18189" {
 		t.Fatalf("legacy report lost or changed fields: %+v", legacy)
@@ -124,8 +139,10 @@ func TestObservationWireFormatAndLegacyCompatibility(t *testing.T) {
 		ObservedAt time.Time `json:"observed_at"`
 	}
 	var events struct {
-		Health []stamp `json:"health_checks"`
-		Edges  []stamp `json:"peer_edges"`
+		Confirmed  []stamp `json:"confirmed_nodes"`
+		Discovered []stamp `json:"discovered_nodes"`
+		Health     []stamp `json:"health_checks"`
+		Edges      []stamp `json:"peer_edges"`
 	}
 	if err := json.Unmarshal(raw, &events); err != nil {
 		t.Fatal(err)
@@ -136,9 +153,108 @@ func TestObservationWireFormatAndLegacyCompatibility(t *testing.T) {
 			t.Fatalf("event IDs must be distinct UUIDv4 values, got %s", id)
 		}
 		seen[event.ID] = true
+	}
+	for _, event := range slices.Concat(events.Confirmed, events.Discovered, events.Health, events.Edges) {
 		if ts := event.ObservedAt; ts.Location() != time.UTC || ts.Nanosecond()%1000 != 0 || ts.Before(before) || ts.After(after) {
 			t.Errorf("observed_at = %s, want UTC enqueue time at microsecond precision", ts)
 		}
+	}
+}
+
+func TestReportUsesKeysAtEnqueueAcrossSharedAddressAndPriorBatch(t *testing.T) {
+	ctx := t.Context()
+	const address = "198.51.100.21:18189"
+	s := mustNewStore(t, testConfig("https://central.example"))
+	type payload struct {
+		Health []map[string]any `json:"health_checks"`
+		Edges  []map[string]any `json:"peer_edges"`
+	}
+	var sent []payload
+	s.cfg.HTTPClient.Transport = reportTransport(func(body []byte) error {
+		var report payload
+		if err := json.Unmarshal(body, &report); err != nil {
+			return err
+		}
+		sent = append(sent, report)
+		// All pending records fit in one batch here. Verify the byte cap
+		// includes the new fields, down to the serialized timestamp length.
+		var raw map[string][]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return err
+		}
+		delete(raw, "self_identity")
+		var size int
+		for _, records := range raw {
+			for _, record := range records {
+				size += len(record)
+			}
+		}
+		if got := s.DeliveryStats().PendingBytes; got != size {
+			t.Errorf("pending bytes = %d, wire records = %d", got, size)
+		}
+		return nil
+	})
+	check := func(id uuid.UUID) {
+		t.Helper()
+		if err := s.RecordHealthCheck(ctx, storage.HealthCheckInput{NodeID: id, ProbeSource: storage.ProbeSourceP2P}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	placeholder, err := s.UpsertDiscoveredNode(ctx, address, storage.DiscoverySourceP2P, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown, err := s.UpsertDiscoveredNode(ctx, "198.51.100.22:18189", storage.DiscoverySourceP2P, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(placeholder.ID)
+	if err := s.RecordPeerEdgeObservation(ctx, placeholder.ID, unknown.ID); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte{0x00, 0xaa}
+	a, err := s.UpsertConfirmedNode(ctx, address, key, storage.DiscoverySourceP2P)
+	if err != nil || a.ID != placeholder.ID {
+		t.Fatalf("promotion = %+v, %v", a, err)
+	}
+	key[1] = 0xbb
+	b, err := s.UpsertConfirmedNode(ctx, address, key, storage.DiscoverySourceP2P)
+	if err != nil || b.ID == a.ID {
+		t.Fatalf("distinct key at shared address = %+v, %v", b, err)
+	}
+	key[1] = 0xcc
+	if err := s.flushOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Both confirmations have already left the queue. Resolving only by
+	// address would now attribute every measurement to the same peer.
+	check(a.ID)
+	check(b.ID)
+	if err := s.RecordPeerEdgeObservation(ctx, b.ID, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flushOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 2 || len(sent[0].Health) != 1 || len(sent[0].Edges) != 1 || len(sent[1].Health) != 2 || len(sent[1].Edges) != 1 {
+		t.Fatalf("reports = %+v", sent)
+	}
+	if _, ok := sent[0].Health[0]["public_key"]; ok {
+		t.Errorf("confirmation rewrote an earlier address-only check: %+v", sent[0])
+	}
+	for _, key := range []string{"from_public_key", "to_public_key"} {
+		if _, ok := sent[0].Edges[0][key]; ok {
+			t.Errorf("address-only edge should omit %s: %+v", key, sent[0])
+		}
+	}
+	for i, want := range []string{"00aa", "00bb"} {
+		if h := sent[1].Health[i]; h["address"] != address || h["public_key"] != want {
+			t.Errorf("health check %d lost identity: %+v", i, h)
+		}
+	}
+	if edge := sent[1].Edges[0]; edge["from_address"] != address || edge["to_address"] != address ||
+		edge["from_public_key"] != "00bb" || edge["to_public_key"] != "00aa" {
+		t.Errorf("shared endpoint edge lost identity: %+v", edge)
 	}
 }
 
@@ -250,11 +366,95 @@ func TestFlushKeepsObservationIdentityAcrossSmallerRetryBatches(t *testing.T) {
 		t.Fatalf("retried in %d requests, want 6", len(got))
 	}
 	for i := range 2 {
-		if checks := got[2+i].HealthChecks; len(checks) != 1 || checks[0].observation != want.HealthChecks[i].observation {
+		if nodes := got[i].ConfirmedNodes; len(nodes) != 1 || nodes[0] != want.ConfirmedNodes[i] {
+			t.Errorf("confirmation %d changed on retry: %+v", i, nodes)
+		}
+		if checks := got[2+i].HealthChecks; len(checks) != 1 || checks[0] != want.HealthChecks[i] {
 			t.Errorf("health event %d changed on retry: %+v", i, checks)
 		}
 		if edges := got[4+i].PeerEdges; len(edges) != 1 || edges[0] != want.PeerEdges[i] {
 			t.Errorf("edge event %d changed on retry: %+v", i, edges)
+		}
+	}
+}
+
+func TestFlushAccountsForCentralRejectionsOnlyOnAcknowledgement(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig("https://central.example")
+	const partial = `{"confirmed_nodes_applied":1,"confirmed_nodes_rejected":1,"discovered_nodes_rejected":1,"health_checks_rejected":1,"peer_edges_rejected":1}`
+	var logs strings.Builder
+	cfg.Logf = func(format string, args ...any) { fmt.Fprintf(&logs, format+"\n", args...) }
+	var requests [][]byte
+	cfg.HTTPClient.Transport = localEndpoint(func(req *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		requests = append(requests, raw)
+		switch len(requests) {
+		case 1:
+			return localReply(http.StatusServiceUnavailable, partial)
+		case 2:
+			return localReply(http.StatusOK, partial)
+		default:
+			return localReply(http.StatusOK, `{"confirmed_nodes_applied":1}`)
+		}
+	})
+	var results []bool
+	var samples []DeliveryStats
+	var s *Store
+	cfg.OnFlushResult = func(success bool) {
+		results = append(results, success)
+		samples = append(samples, s.DeliveryStats())
+	}
+	s = mustNewStore(t, cfg)
+	a := enqueueNode(t, s, "a:1")
+	enqueueNode(t, s, "independent:2")
+	b, err := s.UpsertDiscoveredNode(ctx, "b:3", storage.DiscoverySourceP2P, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordHealthCheck(ctx, storage.HealthCheckInput{NodeID: a, ProbeSource: storage.ProbeSourceP2P}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordPeerEdgeObservation(ctx, a, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flushOnce(ctx); err == nil {
+		t.Fatal("unacknowledged batch was treated as delivered")
+	}
+	enqueueNode(t, s, "new:4")
+	if err := s.flushOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 3 || !bytes.Equal(requests[0], requests[1]) || !bytes.Contains(requests[2], []byte("new:4")) {
+		t.Fatalf("unexpected retries or blocked tail: %q", requests)
+	}
+	if !slices.Equal(results, []bool{false, true, true}) ||
+		samples[0].Pending != 5 || samples[0].CentralRejected != 0 || !samples[0].LastSuccess.IsZero() ||
+		samples[1].Pending != 1 || samples[1].CentralRejected != 4 || samples[1].LastSuccess.IsZero() ||
+		samples[2].Pending != 0 || samples[2].PendingBytes != 0 || samples[2].CentralRejected != 4 || samples[2].Rejected != 0 {
+		t.Fatalf("flush results = %v, stats = %+v", results, samples)
+	}
+	for _, field := range []string{"confirmed_nodes_rejected=1", "discovered_nodes_rejected=1", "health_checks_rejected=1", "peer_edges_rejected=1"} {
+		if strings.Count(logs.String(), field) != 1 {
+			t.Errorf("want one logged %s in %q", field, logs.String())
+		}
+	}
+}
+
+func TestFlushInvalidRejectionCountsCannotCorruptCounters(t *testing.T) {
+	s := mustNewStore(t, testConfig("https://central.example"))
+	enqueueNode(t, s, "a:1")
+	for _, body := range []string{`{"confirmed_nodes_rejected":-1}`, `{"health_checks_rejected":1}`} {
+		s.cfg.HTTPClient.Transport = localEndpoint(func(*http.Request) (*http.Response, error) {
+			return localReply(http.StatusOK, body)
+		})
+		if err := s.flushOnce(t.Context()); err == nil {
+			t.Fatalf("accepted impossible counts in %s", body)
+		}
+		if d := s.DeliveryStats(); d.Pending != 1 || d.CentralRejected != 0 {
+			t.Fatalf("invalid acknowledgement changed queue or counters: %+v", d)
 		}
 	}
 }
