@@ -665,17 +665,29 @@ func buildTopPeeredRows(ctx context.Context, store storage.Store, degrees []stor
 	if err != nil {
 		return nil, err
 	}
+	// A confirmation can retire a ranked placeholder before GetNodes.
+	// Keep the remaining rankings in order. A survivor's current degree
+	// will be recomputed on the next request.
+	visible := make([]storage.NodeDegree, 0, len(nodes))
+	ids = ids[:0]
+	for _, nd := range degrees {
+		n, ok := nodes[nd.NodeID]
+		if !ok || api.IsCollectorRole(n.Tags) {
+			continue
+		}
+		visible = append(visible, nd)
+		ids = append(ids, nd.NodeID)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
 	addrs, err := store.ListNodeAddressesForNodes(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	rows := make([]topPeeredRow, 0, len(degrees))
-	for _, nd := range degrees {
-		n := nodes[nd.NodeID]
-		if api.IsCollectorRole(n.Tags) {
-			continue
-		}
-		view := scrubForDisplay(n, addrs[nd.NodeID])
+	rows := make([]topPeeredRow, 0, len(visible))
+	for _, nd := range visible {
+		view := scrubForDisplay(nodes[nd.NodeID], addrs[nd.NodeID])
 		rows = append(rows, topPeeredRow{
 			ID:                    nd.NodeID,
 			Identity:              view.Identity,
