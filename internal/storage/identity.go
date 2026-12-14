@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 
@@ -106,16 +107,20 @@ func (s *pgStore) UpsertDiscoveredNode(ctx context.Context, address string, sour
 // upsertDiscovered also serves registration finalization, inside the
 // transaction that locks and approves the pending submission.
 func upsertDiscovered(ctx context.Context, tx pgx.Tx, address string, source DiscoverySource, tags map[string]any, label *string) (Node, error) {
+	id, err := nodeAtAddress(ctx, tx, address)
+	if err != nil {
+		return Node{}, err
+	}
+	return writeDiscovery(ctx, tx, id, address, source, tags, label)
+}
+
+func writeDiscovery(ctx context.Context, tx pgx.Tx, id uuid.UUID, address string, source DiscoverySource, tags map[string]any, label *string) (Node, error) {
 	if tags == nil {
 		tags = map[string]any{}
 	}
 	raw, err := json.Marshal(tags)
 	if err != nil {
 		return Node{}, fmt.Errorf("storage: marshal tags: %w", err)
-	}
-	id, err := nodeAtAddress(ctx, tx, address)
-	if err != nil {
-		return Node{}, err
 	}
 	var row pgx.Row
 	if id == uuid.Nil {
@@ -249,6 +254,25 @@ func mergeRegistration(ctx context.Context, tx pgx.Tx, known, alias Node) error 
 	other, _ := alias.Tags["owner"].(string)
 	if owner != "" && other != "" && owner != other {
 		return ErrOwnerConflict
+	}
+	if alias.WalletHTTPPort != nil {
+		endpoint, ok := alias.WalletEndpoint()
+		if !ok {
+			return ErrWalletTargetChanged
+		}
+		if existing, hasWallet := known.WalletEndpoint(); hasWallet && endpoint != existing {
+			return ErrWalletTargetChanged
+		}
+		// A historical port-only approval used this placeholder's primary
+		// host. Preserve that endpoint when the surviving primary differs.
+		host, _, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			return ErrWalletTargetChanged
+		}
+		if _, err := tx.Exec(ctx, `UPDATE nodes SET wallet_http_host=$2,wallet_http_port=$3 WHERE id=$1`,
+			known.ID, host, alias.WalletHTTPPort); err != nil {
+			return fmt.Errorf("storage: preserve wallet approval: %w", err)
+		}
 	}
 	// Merge arbitrary metadata in PostgreSQL to preserve unrecognized
 	// JSON types and numerical precision. Apply only explicit overrides.

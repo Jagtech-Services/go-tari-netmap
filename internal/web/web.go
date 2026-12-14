@@ -880,15 +880,15 @@ func handleWalletNodes(tmpl *template.Template, store storage.Store, walletHTTPE
 				continue
 			}
 
-			host, _, err := net.SplitHostPort(pn.Addresses[0])
-			if err != nil || host == "" {
+			endpoint, ok := n.WalletEndpoint()
+			if !ok || !publicWalletHost(endpoint, pn.Addresses) {
 				continue
 			}
 
 			row := walletNodeRow{
 				NodeID:   n.ID,
 				Identity: buildIdentity(pn.PublicKey),
-				Address:  net.JoinHostPort(host, strconv.Itoa(*pn.WalletHTTPPort)),
+				Address:  endpoint,
 			}
 
 			latest, err := store.GetLatestHealthCheck(ctx, n.ID, storage.ProbeSourceWalletHTTP)
@@ -1056,4 +1056,19 @@ func handleNodeDetail(tmpl *template.Template, store storage.Store) http.Handler
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	}
+}
+
+// publicWalletHost checks the exact endpoint host against the addresses
+// allowed by ScrubNode. Never substitute a different visible alias.
+func publicWalletHost(endpoint string, addresses []string) bool {
+	host, _, err := net.SplitHostPort(endpoint)
+	if err != nil || host == "" {
+		return false
+	}
+	for _, addr := range addresses {
+		if h, _, err := net.SplitHostPort(addr); err == nil && h == host {
+			return true
+		}
+	}
+	return false
 }

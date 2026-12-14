@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -269,6 +270,10 @@ type Store interface {
 	// non-nil, empty slice (never nil) when nothing qualifies.
 	ListSeedCandidates(ctx context.Context, since time.Duration) ([]SeedCandidate, error)
 
+	// Atomic admin decisions reject an outdated snapshot with no side effects.
+	FinalizeRegistration(ctx context.Context, expected PendingSubmission) (Node, PendingSubmission, error)
+	FinalizeWalletRegistration(ctx context.Context, expected PendingWalletSubmission, probed Node, outcome WalletProbeOutcome) (Node, PendingWalletSubmission, error)
+
 	// IsAddressPubliclyOptedIn reports whether address already belongs
 	// to a node whose discovery_source is registry_submitted or both —
 	// i.e. an address whose owner has already opted in to public
@@ -425,16 +430,8 @@ type Store interface {
 	// that) and never touches node_health/nodes.
 	RecordWalletSubmissionProbeResult(ctx context.Context, id uuid.UUID, reachable bool) error
 
-	// ApprovePendingWalletSubmission marks wallet-node submission id as approved,
-	// setting reviewed_at, promoted_node_id, and the "permissions matrix" probe outcome
-	// fields (probe_succeeded = true, probe_checked_at = now(), probe_is_synced/
-	// probe_height from outcome) -- see PendingWalletSubmission's doc comment for what
-	// those fields mean. It does NOT itself set nodes.wallet_http_port -- that is a
-	// separate Store.SetNodeWalletHTTPPort call the caller (handleApproveWalletSubmission)
-	// makes alongside this one, inside the same handler, AFTER its own synchronous
-	// sanity probe has already succeeded; by the time this method is ever called, the
-	// probe that outcome describes has already passed. Returns an error if the
-	// submission is not currently "pending", mirroring ApprovePendingSubmission's guard.
+	// ApprovePendingWalletSubmission records only a decision for legacy
+	// callers. HTTP approvals use FinalizeWalletRegistration instead.
 	ApprovePendingWalletSubmission(ctx context.Context, id uuid.UUID, promotedNodeID uuid.UUID, outcome WalletProbeOutcome) error
 
 	// RejectPendingWalletSubmission marks wallet-node submission id as rejected, setting
@@ -499,7 +496,7 @@ func (s *pgStore) Migrate(ctx context.Context) error {
 }
 
 // nodeColumns is the column list, in order, matching scanNode's Scan calls.
-const nodeColumns = "id, address, public_key, discovery_source, tags, label, first_seen, last_seen, wallet_http_port"
+const nodeColumns = "id, address, public_key, discovery_source, tags, label, first_seen, last_seen, wallet_http_port, wallet_http_host"
 
 // rowQuerier is the subset of *pgxpool.Pool's and pgx.Tx's method sets that
 // getNodeByID needs, letting it run against either a plain pool query or a
@@ -512,7 +509,7 @@ type rowQuerier interface {
 func scanNode(row pgx.Row) (Node, error) {
 	var n Node
 	var tagsOut []byte
-	if err := row.Scan(&n.ID, &n.Address, &n.PublicKey, &n.DiscoverySource, &tagsOut, &n.Label, &n.FirstSeen, &n.LastSeen, &n.WalletHTTPPort); err != nil {
+	if err := row.Scan(&n.ID, &n.Address, &n.PublicKey, &n.DiscoverySource, &tagsOut, &n.Label, &n.FirstSeen, &n.LastSeen, &n.WalletHTTPPort, &n.WalletHTTPHost); err != nil {
 		return Node{}, err
 	}
 	if err := json.Unmarshal(tagsOut, &n.Tags); err != nil {
@@ -1618,8 +1615,12 @@ func scanPendingSubmission(row pgx.Row) (PendingSubmission, error) {
 // (see UpsertConfirmedNode's case (b): a node can have multiple
 // simultaneously-valid addresses).
 func (s *pgStore) IsAddressPubliclyOptedIn(ctx context.Context, address string) (bool, error) {
+	return isAddressPubliclyOptedIn(ctx, s.pool, address)
+}
+
+func isAddressPubliclyOptedIn(ctx context.Context, q rowQuerier, address string) (bool, error) {
 	var optedIn bool
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM node_addresses na
 			JOIN nodes n ON n.id = na.node_id
@@ -1644,6 +1645,10 @@ func (s *pgStore) IsAddressPubliclyOptedIn(ctx context.Context, address string) 
 // needed. ORDER BY last_seen DESC + LIMIT 1 deterministically picks the most-recently-seen
 // match in the (rare) case more than one node has an address with this host.
 func (s *pgStore) FindNodeByHost(ctx context.Context, host string) (Node, bool, error) {
+	return findNodeByHost(ctx, s.pool, host, false)
+}
+
+func findNodeByHost(ctx context.Context, q rowQuerier, host string, lock bool) (Node, bool, error) {
 	if host == "" {
 		return Node{}, false, fmt.Errorf("storage: host is required")
 	}
@@ -1651,17 +1656,21 @@ func (s *pgStore) FindNodeByHost(ctx context.Context, host string) (Node, bool, 
 	plainPrefix := host + ":"
 	bracketedPrefix := "[" + host + "]:"
 
-	row := s.pool.QueryRow(ctx, `
-		SELECT `+nodeColumns+` FROM nodes
+	query := `
+		SELECT ` + nodeColumns + ` FROM nodes
 		WHERE id = (
 			SELECT n.id FROM nodes n
 			LEFT JOIN node_addresses na ON na.node_id = n.id
 			WHERE starts_with(COALESCE(na.address, n.address), $1)
 			   OR starts_with(COALESCE(na.address, n.address), $2)
-			ORDER BY n.last_seen DESC
+			ORDER BY n.last_seen DESC,n.id
 			LIMIT 1
 		)
-	`, plainPrefix, bracketedPrefix)
+	`
+	if lock {
+		query += " FOR UPDATE"
+	}
+	row := q.QueryRow(ctx, query, plainPrefix, bracketedPrefix)
 	n, err := scanNode(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1694,7 +1703,8 @@ func (s *pgStore) CreatePendingSubmission(ctx context.Context, address string, l
 		INSERT INTO pending_submissions (address, label, owner_tag, status, submitted_at)
 		VALUES ($1, $2, $3, 'pending', now())
 		ON CONFLICT (address) WHERE status = 'pending'
-		DO UPDATE SET label = $2, owner_tag = $3, submitted_at = now()
+		DO UPDATE SET label = $2, owner_tag = $3,
+            submitted_at = GREATEST(clock_timestamp(),pending_submissions.submitted_at + interval '1 microsecond')
 		RETURNING `+pendingSubmissionColumns, address, label, ownerTag)
 	ps, err := scanPendingSubmission(row)
 	if err != nil {
@@ -1769,7 +1779,7 @@ func (s *pgStore) ApprovePendingSubmission(ctx context.Context, id uuid.UUID, pr
 		if _, err := s.GetPendingSubmission(ctx, id); err != nil {
 			return err
 		}
-		return fmt.Errorf("storage: submission %s is not pending", id)
+		return fmt.Errorf("storage: submission %s is not pending: %w", id, ErrSubmissionChanged)
 	}
 	return nil
 }
@@ -1825,7 +1835,7 @@ func (s *pgStore) RejectPendingSubmission(ctx context.Context, id uuid.UUID, rea
 		if _, err := s.GetPendingSubmission(ctx, id); err != nil {
 			return err
 		}
-		return fmt.Errorf("storage: submission %s is not pending", id)
+		return fmt.Errorf("storage: submission %s is not pending: %w", id, ErrSubmissionChanged)
 	}
 	return nil
 }
@@ -1910,7 +1920,7 @@ func (s *pgStore) UpsertGeoIPCache(ctx context.Context, entries []GeoIPEntry) er
 // SetNodeWalletHTTPPort implements Store -- see its doc comment on the Store interface for
 // the hard safety rule this is one half of enforcing.
 func (s *pgStore) SetNodeWalletHTTPPort(ctx context.Context, id uuid.UUID, port *int) error {
-	if _, err := s.pool.Exec(ctx, `UPDATE nodes SET wallet_http_port = $1 WHERE id = $2`, port, id); err != nil {
+	if _, err := s.pool.Exec(ctx, `UPDATE nodes SET wallet_http_port = $1, wallet_http_host = NULL WHERE id = $2`, port, id); err != nil {
 		return fmt.Errorf("storage: set node wallet_http_port: %w", err)
 	}
 	return nil
@@ -1926,13 +1936,16 @@ func (s *pgStore) SetNodeWalletHTTPPortByAddress(ctx context.Context, address st
 		return false, fmt.Errorf("storage: address is required")
 	}
 
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return false, fmt.Errorf("storage: invalid wallet node address %q", address)
+	}
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE nodes SET wallet_http_port = $2
-		WHERE id = COALESCE(
-			(SELECT node_id FROM node_addresses WHERE address = $1),
-			(SELECT id FROM nodes WHERE address = $1 LIMIT 1)
-		)
-	`, address, port)
+        UPDATE nodes SET wallet_http_port=$2,wallet_http_host=$3
+        WHERE id=COALESCE(
+            (SELECT node_id FROM node_addresses WHERE address=$1 ORDER BY last_seen DESC,node_id LIMIT 1),
+            (SELECT id FROM nodes WHERE address=$1 ORDER BY last_seen DESC,id LIMIT 1)
+        )`, address, port, host)
 	if err != nil {
 		return false, fmt.Errorf("storage: set node wallet_http_port by address: %w", err)
 	}
@@ -1996,7 +2009,8 @@ func (s *pgStore) CreatePendingWalletSubmission(ctx context.Context, host string
 		INSERT INTO pending_wallet_submissions (host, wallet_http_port, status, submitted_at)
 		VALUES ($1, $2, 'pending', now())
 		ON CONFLICT (host) WHERE status = 'pending'
-		DO UPDATE SET wallet_http_port = $2, submitted_at = now()
+		DO UPDATE SET wallet_http_port = $2, probe_attempted_at=NULL,probe_reachable=NULL,
+            submitted_at = GREATEST(clock_timestamp(),pending_wallet_submissions.submitted_at + interval '1 microsecond')
 		RETURNING `+pendingWalletSubmissionColumns, host, walletHTTPPort)
 	ps, err := scanPendingWalletSubmission(row)
 	if err != nil {
@@ -2085,7 +2099,7 @@ func (s *pgStore) ApprovePendingWalletSubmission(ctx context.Context, id uuid.UU
 		if _, err := s.GetPendingWalletSubmission(ctx, id); err != nil {
 			return err
 		}
-		return fmt.Errorf("storage: wallet submission %s is not pending", id)
+		return fmt.Errorf("storage: wallet submission %s is not pending: %w", id, ErrSubmissionChanged)
 	}
 	return nil
 }
@@ -2107,7 +2121,7 @@ func (s *pgStore) RejectPendingWalletSubmission(ctx context.Context, id uuid.UUI
 		if _, err := s.GetPendingWalletSubmission(ctx, id); err != nil {
 			return err
 		}
-		return fmt.Errorf("storage: wallet submission %s is not pending", id)
+		return fmt.Errorf("storage: wallet submission %s is not pending: %w", id, ErrSubmissionChanged)
 	}
 	return nil
 }
