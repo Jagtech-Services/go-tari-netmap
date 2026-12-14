@@ -77,17 +77,13 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
-	"time"
 
 	"github.com/flynn/noise"
 
@@ -182,6 +178,24 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Bind both listeners before starting the scanner or creating a store
+	// whose final flush would otherwise advertise a failed startup.
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return fmt.Errorf("listening on %s: %w", *addr, err)
+	}
+	defer listener.Close()
+
+	var metricsListener net.Listener
+	if *metricsAddr != "" {
+		// Use only the configured internal address, never the public P2P bind.
+		metricsListener, err = net.Listen("tcp", *metricsAddr)
+		if err != nil {
+			return fmt.Errorf("listening on -metrics-addr %s: %w", *metricsAddr, err)
+		}
+		defer metricsListener.Close()
+	}
+
 	// Remote-collector mode (see this binary's own doc comment): storage.Store is backed by
 	// internal/remotestore, which talks to the central system's HTTP API -- this binary
 	// never opens a direct Postgres connection, and never calls store.Migrate (schema
@@ -196,79 +210,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configuring remote store: %w", err)
 	}
-	defer store.Close()
 	metrics.registerDelivery(store)
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := store.Run(ctx); err != nil {
-			log.Printf("main: remote store run error: %v", err)
-		}
-	}()
-
-	// Active-scanner role: the same internal/collector.Collector logic cmd/netmap's own
-	// binary runs, wired against the exact same remote store above -- mirroring
-	// cmd/netmap/main.go's own collector wiring, minus anything Postgres-specific (there is
-	// none left to remove beyond storage.New/store.Migrate, already absent above).
 	activeScanner := newActiveScanner(store, metrics, scanner)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := activeScanner.Run(ctx); err != nil {
-			log.Printf("main: active scanner run error: %v", err)
-		}
-	}()
-
-	listener, err := net.Listen("tcp", *addr)
-	if err != nil {
-		return fmt.Errorf("listening on %s: %w", *addr, err)
-	}
-	defer listener.Close()
-	log.Printf("main: listening on %s", listener.Addr())
-
-	go func() {
-		<-ctx.Done()
-		log.Printf("main: shutting down")
-		listener.Close()
-	}()
-
-	var metricsWG sync.WaitGroup
-	if *metricsAddr != "" {
-		// CRITICAL: this listener MUST be internal-only (see -metrics-addr's own help text
-		// above) -- it is a completely separate net.Listener/http.Server from the P2P listener
-		// above, bound to whatever address the operator configured. This binary does not
-		// enforce or validate that the given address isn't the public one; that's on the
-		// operator, per the flag's help text -- but never default *metricsAddr to a bare
-		// ":PORT" form yourself, and never wire it to *publicTCPAddr/listener.Addr() by
-		// accident. If you're reading this because you're about to change this call: binding
-		// 0.0.0.0 (or a public IP) here exposes internal metrics -- including per-substream
-		// protocol/DB-write detail -- to the same public network this responder's P2P port is
-		// deliberately exposed to; that is NOT the intent of this flag.
-		metricsListener, err := net.Listen("tcp", *metricsAddr)
-		if err != nil {
-			return fmt.Errorf("listening on -metrics-addr %s: %w", *metricsAddr, err)
-		}
-		metricsServer := newMetricsServer(store, metrics)
-		log.Printf("main: serving /metrics and /healthz on %s (internal-only -- never expose this address publicly)", metricsListener.Addr())
-
-		metricsWG.Add(1)
-		go func() {
-			defer metricsWG.Done()
-			if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("main: metrics server error: %v", err)
-			}
-		}()
-
-		go func() {
-			<-ctx.Done()
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer shutdownCancel()
-			_ = metricsServer.Shutdown(shutdownCtx)
-		}()
-	}
-
 	responder := &dbBackedResponder{store: store, logf: log.Printf, metrics: metrics}
 
 	// NOTE: go-tari-lib/v3 v3.1.0 (the tagged release this repo pins post-migration) does
@@ -299,14 +242,19 @@ func run() error {
 		Logf:           log.Printf,
 	}
 
-	err = p2p.Serve(ctx, profile.Listener(listener), cfg)
-	if err != nil && !errors.Is(err, net.ErrClosed) {
-		return fmt.Errorf("serving: %w", err)
+	sat := satellite{
+		peers:     profile.Listener(listener),
+		responder: cfg,
+		store:     store,
+		scan:      activeScanner.Run,
 	}
-	log.Printf("main: responder loop exited cleanly")
-	metricsWG.Wait()
-	wg.Wait()
-	return nil
+	log.Printf("main: listening on %s", listener.Addr())
+	if metricsListener != nil {
+		sat.metrics = metricsListener
+		sat.server = newMetricsServer(store, metrics)
+		log.Printf("main: serving /metrics and /healthz on %s (internal-only -- never expose this address publicly)", metricsListener.Addr())
+	}
+	return sat.serve(ctx)
 }
 
 // parseAdvertisedAddresses validates and encodes this binary's -public-tcp-addr/-onion3-addr
