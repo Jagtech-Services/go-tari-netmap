@@ -14,16 +14,16 @@ Tari network peer-topology + node-health mapping tool for mining-pool operators 
   `node_health` time-series table. Migrations live in `internal/storage/migrations` and are
   applied by a small embedded-`.sql`-file runner (`internal/storage/migrate.go`), tracked in a
   `schema_migrations` table.
-  - **TimescaleDB is optional.** `0002_timescale_hypertable_optional.sql` converts
-    `node_health` into a TimescaleDB hypertable, but not every target Postgres instance has a
-    working TimescaleDB extension installed. The migration runner treats any migration file
-    with `_optional` in its name as best-effort: if it fails, the error is logged and the
-    migration is left unrecorded (so it's retried on the next startup) instead of aborting
-    startup. The base `node_health` table itself is created unconditionally in
-    `0001_init.sql` and must always succeed. (This project's own dev sandbox is a case where
-    the optional step currently fails: Postgres 17 without a TimescaleDB binary compatible
-    with that build, and no root access to install a matching one — the app still starts and
-    works fine without the hypertable conversion.)
+  - Plain PostgreSQL is supported. Provide separate retention for `node_health`
+    on that profile. TimescaleDB conversion (0002) runs after the partition-compatible
+    key (0005). Optional SQL failures are logged and retried on later starts.
+    Migrations require a session-pinned connection for the startup advisory lock.
+    Rehearse conversion of a populated table on a copy before restarting.
+  - On installations that require TimescaleDB, enable `-require-timescale-retention`
+    on the central service after checking the policy. Startup then verifies the actual
+    hypertable and a scheduled 30-day retention job, including after a restore.
+    The flag defaults off. It leaves existing policy settings intact. Monitor the job's
+    execution separately and remove the flag before rolling back to older binaries.
 - **API** (`internal/api`) — an HTTP API (mounted at `/api/`) exposing node registry
   submission/listing, per-node health history, and the topology graph as JSON.
 - **Web UI** (`internal/web`) — a server-rendered htmx + Go `html/template` dashboard (no
