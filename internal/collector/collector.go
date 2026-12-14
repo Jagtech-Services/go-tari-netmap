@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/Jagtech-Services/go-tari-netmap/internal/geoip"
@@ -49,7 +50,7 @@ const PollIntervalUnconfirmed = 15 * time.Minute
 // PollIntervalLikelyDead is the poll interval for unconfirmed placeholder
 // nodes (Node.PublicKey == nil) that have failed 3+ consecutive probes
 // with zero successes — "likely dead" per the same heuristic as web.go's
-// computeLikelyDead (see collectorLikelyDead in this file). Such nodes are
+// computeLikelyDead (see storage.IsLikelyDead). Such nodes are
 // checked on a weekly cadence instead of every PollIntervalUnconfirmed,
 // since they are overwhelmingly likely to be permanently-gone gossip
 // ghosts: Tari's gossip protocol has no upstream expiry mechanism, so a
@@ -103,8 +104,7 @@ const PollIntervalNeverContacted = NewNodeCheckpoint1
 // node-politeness norms.
 //
 // A node graduates out of this schedule the instant it confirms
-// (PublicKey != nil) — see pollInterval's doc comment, this happens by
-// construction with no extra code needed. A node that is still
+// (PublicKey != nil). A node that is still
 // unconfirmed once all three checkpoints have elapsed (age >=
 // NewNodeCheckpoint3) falls back to the existing
 // PollIntervalLikelyDead/PollIntervalUnconfirmed logic, unchanged.
@@ -167,20 +167,8 @@ const defaultNeverContactedTickInterval = 1 * time.Minute
 // the queue.
 const DiscoveryPassDeadline = 4 * time.Minute
 
-// ownedDiscoveryWorkers bounds the number of concurrent in-flight
-// GetPeers calls within a single DiscoverOwned pass, mirroring
-// maxGRPCPollWorkers' errgroup.SetLimit pattern in poll() but sized very
-// differently: there are only ever a handful of owned/seed nodes in
-// production (unlike the tens of thousands of generic nodes
-// maxGRPCPollWorkers is sized for), so serializing them behind each other's
-// dial timeouts (up to dialTimeout, 180s, each — see
-// grpc_client.go/p2p_client.go) is exactly the kind of avoidable
-// head-of-line delay DiscoverOwned exists to eliminate. 16 is a
-// deliberate, named choice within this repo's suggested 10-20-worker
-// range for this loop — comfortably more than the expected owned/seed
-// population size, so every owned/seed node's GetPeers call can be
-// genuinely in flight at once every pass, with no queueing at all in
-// the common case.
+// ownedDiscoveryWorkers limits the owned discovery fan-out. Each actual
+// GetPeers call also consumes a slot from the transport's shared budget.
 const ownedDiscoveryWorkers = 16
 
 // defaultGeoIPRefreshTickInterval is how often Run checks the /map
@@ -230,28 +218,14 @@ const GeoIPSuccessTTL = 30 * 24 * time.Hour
 // be retried on every single refresh tick.
 const GeoIPFailedTTL = 24 * time.Hour
 
-// maxGRPCPollWorkers bounds the number of concurrent in-flight gRPC PollOnce dials within a
-// single poll() pass (shared by PollOwnedConfirmed, PollGenericConfirmed, PollUnconfirmed, and
-// PollNeverContacted). Each
-// gRPC dial can take up to dialTimeout (see grpc_client.go, currently 180s), and with tens of
-// thousands of tracked nodes, fully sequential dialing cannot remotely keep up with the poll
-// cadences above — see this repo's collector-concurrency-brief for the full rationale.
-// Originally raised to 100 as a deliberate step up from strictly-sequential (1) per Alex's
-// request to "walk the network more aggressively"; raised again to 250 per updated guidance
-// from Alex, for the same reason. Cut back down to 50 as a precautionary reduction in this
-// tuning pass (not tied to any observed gRPC-side saturation) — still a fixed, bounded worst
-// case (never one goroutine per due node, unbounded), just a smaller deliberate number.
-//
-// Named maxGRPCPollWorkers (previously maxPollWorkers, before the P2P dial got its own,
-// separate, much smaller concurrency bound -- see maxP2PWorkersPerShard) because a single local
-// Tor SocksPort instance saturates catastrophically anywhere near this many concurrent hidden-
-// service circuit builds, even though 50 is completely fine for gRPC dials -- gRPC and P2P/
-// onion dials are no longer dispatched through one shared errgroup, see poll()'s doc comment.
+// maxGRPCPollWorkers limits gRPC dials across the collector's scheduled
+// poll and discovery loops. P2P has its own lower per-shard limit.
 const maxGRPCPollWorkers = 50
 
 // maxP2PWorkersPerShard bounds the number of concurrent in-flight P2P/onion PollOnce dials
-// against a SINGLE Tor SOCKS-proxy shard (see P2PShardIndex/p2pNodeClient.ShardCount) within a
-// single poll() pass. This is deliberately far lower than maxGRPCPollWorkers: a single local Tor
+// against a SINGLE Tor SOCKS-proxy shard (see P2PShardIndex/p2pNodeClient.ShardCount) across
+// all scheduled polls and discovery passes. This is deliberately far lower than
+// maxGRPCPollWorkers: a single local Tor
 // SocksPort instance saturates catastrophically anywhere near 250 concurrent hidden-service
 // circuit builds (confirmed live: journalctl showed "No more HSDir available to query", circuit
 // resets, ~2.4% P2P probe success rate at that concurrency against one Tor instance) even though
@@ -268,7 +242,7 @@ const maxGRPCPollWorkers = 50
 const maxP2PWorkersPerShard = 12
 
 // maxWalletHTTPPollWorkers bounds the number of concurrent in-flight wallet-sync-HTTP
-// PollOnce dials within a single poll() pass, mirroring maxGRPCPollWorkers's shape (a single
+// scheduled dials across all queues, mirroring maxGRPCPollWorkers's shape (a single
 // shared, unsharded pool -- unlike P2P's per-Tor-instance sharding, this transport is
 // clearnet-only, see internal/collector's wallet_http_client.go, so there is no analogous
 // per-proxy saturation concern). Sized the same as maxGRPCPollWorkers since both are ordinary
@@ -392,7 +366,7 @@ type Config struct {
 	// single Discover, PollOwnedConfirmed, PollGenericConfirmed, or PollUnconfirmed pass
 	// (only
 	// immediately before a dial that's actually about to happen — nodes
-	// skipped by a due()/dueForDiscovery cooldown check don't incur it),
+	// skipped by a poll or discovery cooldown don't incur it),
 	// to avoid hammering many different nodes in rapid succession even
 	// when overall pass frequency is polite.
 	//
@@ -636,7 +610,9 @@ type Collector struct {
 	OnPollResult PollResultFunc
 
 	mu            sync.Mutex
-	nextPoll      map[string]time.Time // address -> next poll due time
+	progress      map[uuid.UUID]pollProgress
+	polling       map[string]bool
+	budgets       map[dialTarget]*dialBudget
 	nextDiscovery map[string]time.Time // discoveryCooldownKey(transport, address) -> next discovery-walk due time
 }
 
@@ -650,7 +626,9 @@ type Collector struct {
 func New(cfg Config) *Collector {
 	return &Collector{
 		cfg:           cfg,
-		nextPoll:      make(map[string]time.Time),
+		progress:      make(map[uuid.UUID]pollProgress),
+		polling:       make(map[string]bool),
+		budgets:       make(map[dialTarget]*dialBudget),
 		nextDiscovery: make(map[string]time.Time),
 	}
 }
@@ -726,24 +704,8 @@ func New(cfg Config) *Collector {
 // observe ctx cancellation independently. Run blocks until all eight
 // have exited (via a sync.WaitGroup) and returns nil on clean shutdown.
 //
-// Discover() and DiscoverOwned() only ever touch Storage and the
-// NodeClients — never c.nextPoll — so running them concurrently with the
-// poll loops introduces no new data race. c.nextPoll access is already
-// guarded by c.mu, which is generic over address keys and thus safe for
-// concurrent due/setNextPoll access from all four poll loops
-// simultaneously — PollOwnedConfirmed, PollGenericConfirmed,
-// PollUnconfirmed, and PollNeverContacted only ever touch disjoint
-// address keys (a node belongs to exactly one of the four categories at
-// any given time — see PollOwnedConfirmed's and PollNeverContacted's
-// doc comments), but the mutex makes this safe even so. c.nextDiscovery
-// is shared between Discover and DiscoverOwned (both key it identically
-// via discoveryCooldownKey) and is likewise guarded by c.mu — a shared
-// owned/seed address being discovery-walked concurrently by both loops
-// is a race on WHICH of the two happens to perform that particular
-// dial, never a data race, and either outcome is a correct, complete
-// discovery-walk of that address. RefreshGeoIP touches neither map — it
-// only reads Storage and, when a lookup is actually due, calls
-// GeoIPClient.
+// The four poll loops and both discovery loops share bounded dial slots.
+// c.mu protects admission and completion state, never a network call.
 func (c *Collector) Run(ctx context.Context) error {
 	tick := c.TickInterval
 	if tick <= 0 {
@@ -851,34 +813,28 @@ func (c *Collector) runDiscoverLoop(ctx context.Context, tick time.Duration) {
 	}
 }
 
-// runOwnedConfirmedPollLoop runs PollOwnedConfirmed once immediately,
-// then on every tick, until ctx is cancelled. It runs entirely
-// independently of runDiscoverLoop, runGenericConfirmedPollLoop, and
-// runUnconfirmedPollLoop, on its own ticker (see Run's ownedPollTick,
-// which defaults to PollIntervalPoolOwned) — this is the loop that
-// actually fixes the production timestamp-gap bug (see
-// PollOwnedConfirmed's doc comment): neither a slow/hanging Discover
-// pass, nor a slow/backlogged generic-confirmed pass (dominated by a
-// huge, low-value onion-only tail), nor unconfirmed-node poll
-// volume/backlog can ever delay or starve polling of our own small,
-// fast, business-critical owned nodes.
+// Start the next owner timer after the pass completes. A ticker anchored
+// before a 500 ms dial would fire 500 ms too early and skip a whole cycle.
+// A restarted collector or newly promoted owner can have a partially
+// elapsed cooldown. Wake for that deadline if it comes first.
 func (c *Collector) runOwnedConfirmedPollLoop(ctx context.Context, tick time.Duration) {
-	ticker := time.NewTicker(tick)
-	defer ticker.Stop()
-
-	if err := c.PollOwnedConfirmed(ctx); err != nil {
-		log.Printf("collector: owned-confirmed poll pass error: %v", err)
-	}
-
-	for {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if err := c.PollOwnedConfirmed(ctx); err != nil {
-				log.Printf("collector: owned-confirmed poll pass error: %v", err)
-			}
+		case <-timer.C:
 		}
+		next, err := c.pollOwnedConfirmed(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("collector: owned-confirmed poll pass error: %v", err)
+		}
+		wait := tick
+		if tick == PollIntervalPoolOwned && !next.IsZero() {
+			wait = min(tick, time.Until(next))
+		}
+		timer.Reset(wait)
 	}
 }
 
@@ -914,12 +870,8 @@ func (c *Collector) runGenericConfirmedPollLoop(ctx context.Context, tick time.D
 // every tick, until ctx is cancelled. It runs entirely independently of
 // runDiscoverLoop, runOwnedConfirmedPollLoop, and
 // runGenericConfirmedPollLoop, on its own ticker (see Run's
-// unconfirmedTick) — this loop is explicitly lower-priority than either
-// confirmed-population loop: it never blocks or starves them in any way
-// (no shared per-tick budget, no shared blocking lock held across a
-// dial; the loops' only shared state is c.nextPoll/c.mu, and
-// PollOwnedConfirmed/PollGenericConfirmed/PollUnconfirmed only ever
-// touch disjoint address keys).
+// unconfirmedTick). Owner and first-probe slots remain reserved even if
+// this queue consumes its entire share of the common dial budget.
 func (c *Collector) runUnconfirmedPollLoop(ctx context.Context, tick time.Duration) {
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
@@ -944,16 +896,8 @@ func (c *Collector) runUnconfirmedPollLoop(ctx context.Context, tick time.Durati
 // then on every tick, until ctx is cancelled. It runs entirely
 // independently of runDiscoverLoop, runOwnedConfirmedPollLoop,
 // runGenericConfirmedPollLoop, and runUnconfirmedPollLoop, on its own
-// ticker (see Run's neverContactedTick) — this loop is explicitly the
-// HIGHEST-priority of the poll loops (see PollNeverContacted's doc
-// comment): it must never be blocked or starved by any of the others,
-// and its own (typically much smaller) never-contacted node population
-// must never be crowded out by however large the confirmed or
-// unconfirmed backlogs are. These loops' only shared state is
-// c.nextPoll/c.mu, and PollOwnedConfirmed/PollGenericConfirmed/
-// PollUnconfirmed/PollNeverContacted only ever touch disjoint address
-// keys (a node belongs to exactly one of the four categories at any
-// given time).
+// ticker (see Run's neverContactedTick). A reserved slot per shard
+// allows a first probe while the lower-priority queues are saturated.
 func (c *Collector) runNeverContactedPollLoop(ctx context.Context, tick time.Duration) {
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
@@ -985,22 +929,19 @@ func (c *Collector) runNeverContactedPollLoop(ctx context.Context, tick time.Dur
 // discoverWith BFS (run by runDiscoverLoop) takes. See DiscoverOwned's
 // doc comment for the full starvation-bug rationale.
 func (c *Collector) runOwnedDiscoverLoop(ctx context.Context, tick time.Duration) {
-	ticker := time.NewTicker(tick)
-	defer ticker.Stop()
-
-	if err := c.DiscoverOwned(ctx); err != nil {
-		log.Printf("collector: owned discovery pass error: %v", err)
-	}
-
-	for {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if err := c.DiscoverOwned(ctx); err != nil {
-				log.Printf("collector: owned discovery pass error: %v", err)
-			}
+		case <-timer.C:
 		}
+		if err := c.DiscoverOwned(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("collector: owned discovery pass error: %v", err)
+		}
+		// Discovery cooldowns also start on completion.
+		timer.Reset(tick)
 	}
 }
 
@@ -1066,8 +1007,7 @@ func (c *Collector) Discover(ctx context.Context) error {
 // Every address popped off the queue is still upserted into Storage
 // unconditionally via UpsertDiscoveredNode — recording that a node
 // exists/was seen is cheap and not the politeness concern. What IS gated
-// by a per-node discovery cooldown (dueForDiscovery/setNextDiscovery,
-// mirroring due/setNextPoll) is the client.GetPeers call itself:
+// by a per-node discovery cooldown is the client.GetPeers call itself:
 // re-dialing a node to ask for its current peer list is the
 // expensive/impolite part, so a node not yet due for re-discovery is
 // upserted (recording it was seen this pass) but not dialed, and its
@@ -1114,7 +1054,6 @@ func (c *Collector) discoverWith(ctx context.Context, client NodeClient, transpo
 
 	visited := make(map[string]bool)
 	queue := append([]string{}, c.cfg.SeedNodes...)
-	now := time.Now()
 
 	for len(queue) > 0 {
 		select {
@@ -1131,7 +1070,7 @@ func (c *Collector) discoverWith(ctx context.Context, client NodeClient, transpo
 		}
 		visited[addr] = true
 
-		peers := c.walkNodePeers(ctx, client, transportLabel, addr, now)
+		peers := c.walkNodePeers(ctx, client, transportLabel, addr)
 		for _, peer := range peers {
 			if !visited[peer.Address] {
 				queue = append(queue, peer.Address)
@@ -1172,9 +1111,8 @@ func peerAddressAllowed(hostPort string) bool {
 }
 
 // walkNodePeers performs the actual discovery-walk work for a single
-// addr: it upserts addr into Storage, and — gated by the same per-
-// transport discovery cooldown (dueForDiscovery/setNextDiscovery) as
-// always — calls client.GetPeers and records every reported peer as a
+// addr: it upserts addr into Storage, and subject to the per-transport
+// discovery cooldown calls client.GetPeers and records every reported peer as a
 // discovered node plus a peer-edge observation from addr to it, exactly
 // mirroring discoverWith's original inline per-node logic (including
 // the doc-comment-documented rule that peer-reported pubkeys are never
@@ -1186,11 +1124,7 @@ func peerAddressAllowed(hostPort string) bool {
 // peers to keep enqueuing/walking outward) and DiscoverOwned's flat,
 // single-level fan-out (which deliberately ignores the returned peers —
 // see DiscoverOwned's doc comment for why it only cares about addr's
-// own peer list being fresh, not further traversal from it). now is
-// passed in (rather than called fresh here) so that every node
-// processed within the same discoverWith/discoverOwnedWith pass shares
-// one consistent timestamp for discoveryInterval's cooldown math, as
-// before this extraction.
+// own peer list being fresh, not further traversal from it).
 //
 // NOTE: addr itself is deliberately NOT re-validated by peerAddressAllowed here — only the
 // peers reported *by* addr (peer.Address, below) are. Every possible caller of addr has already
@@ -1201,31 +1135,22 @@ func peerAddressAllowed(hostPort string) bool {
 // (internal/api's handleApproveSubmission) always uses an address that already passed the same
 // private/reserved-IP check via validateSubmittedHost when it was first submitted. Re-validating
 // addr here would be redundant.
-func (c *Collector) walkNodePeers(ctx context.Context, client NodeClient, transportLabel, addr string, now time.Time) []DiscoveredPeer {
+func (c *Collector) walkNodePeers(ctx context.Context, client NodeClient, transportLabel, addr string) []DiscoveredPeer {
+	if ctx.Err() != nil {
+		return nil
+	}
 	fromNode, err := c.Storage.UpsertDiscoveredNode(ctx, addr, storage.DiscoverySourceP2P, nil, nil)
 	if err != nil {
 		log.Printf("collector: [%s] upsert node %s: %v", transportLabel, addr, err)
 		return nil
 	}
 
-	cooldownKey := discoveryCooldownKey(transportLabel, addr)
-	if !c.dueForDiscovery(cooldownKey, now) {
-		return nil
-	}
-
-	if jitter := c.dialJitter(); jitter > 0 {
-		time.Sleep(jitter)
-	}
-
-	peers, err := client.GetPeers(ctx, addr)
-	if err != nil {
-		log.Printf("collector: [%s] get peers for %s: %v", transportLabel, addr, err)
-		return nil
-	}
-	c.setNextDiscovery(cooldownKey, now.Add(c.discoveryInterval(fromNode)))
-
+	peers := c.discoverPeers(ctx, client, transportLabel, addr, fromNode)
 	allowed := make([]DiscoveredPeer, 0, len(peers))
 	for _, peer := range peers {
+		if ctx.Err() != nil {
+			break
+		}
 		if !peerAddressAllowed(peer.Address) {
 			// Reject private/loopback/link-local/multicast/unspecified clearnet peer claims,
 			// best-effort, same convention as the isClaimedAddressAllowed skip in
@@ -1287,7 +1212,7 @@ func discoveryCooldownKey(transportLabel, addr string) string {
 // its own independent cadence). Each worker still goes through the same
 // walkNodePeers helper discoverWith uses — same upsert/edge-recording
 // semantics, same per-transport discovery cooldown
-// (dueForDiscovery/setNextDiscovery) gating the actual GetPeers call,
+// gating the actual GetPeers call,
 // same peer-reported-pubkeys-never-confirmed rule — just without
 // enqueuing the returned peers for further traversal.
 //
@@ -1343,9 +1268,7 @@ func (c *Collector) syncOwnedWalletHTTPPorts(ctx context.Context) {
 
 // discoverOwnedWith fans out walkNodePeers calls, bounded to at most
 // ownedDiscoveryWorkers concurrent in-flight GetPeers calls via an
-// errgroup.Group with SetLimit — mirroring poll()'s existing
-// maxGRPCPollWorkers pattern exactly, just with a much smaller pool sized
-// for a much smaller (owned/seed-only) node set. Every worker always
+// errgroup.Group with SetLimit. Every worker always
 // returns nil (errors are logged inline by walkNodePeers itself,
 // exactly as discoverWith does), so g.Wait()'s return value can never
 // itself report an error — it is returned anyway for symmetry with
@@ -1356,14 +1279,15 @@ func (c *Collector) discoverOwnedWith(ctx context.Context, client NodeClient, tr
 		return err
 	}
 
-	now := time.Now()
 	var g errgroup.Group
 	g.SetLimit(ownedDiscoveryWorkers)
 
 	for _, addr := range addrs {
-		addr := addr
+		if ctx.Err() != nil {
+			break
+		}
 		g.Go(func() error {
-			c.walkNodePeers(ctx, client, transportLabel, addr, now)
+			c.walkNodePeers(ctx, client, transportLabel, addr)
 			return nil
 		})
 	}
@@ -1433,6 +1357,11 @@ func (c *Collector) ownedAddresses(ctx context.Context) ([]string, error) {
 // OwnedPollTickInterval) means a slow/backlogged generic-confirmed pass
 // can never again delay the next owned-confirmed pass.
 func (c *Collector) PollOwnedConfirmed(ctx context.Context) error {
+	_, err := c.pollOwnedConfirmed(ctx)
+	return err
+}
+
+func (c *Collector) pollOwnedConfirmed(ctx context.Context) (time.Time, error) {
 	confirmed := true
 	owned := true
 	return c.poll(ctx, storage.NodeFilter{Confirmed: &confirmed, Owned: &owned})
@@ -1454,7 +1383,8 @@ func (c *Collector) PollOwnedConfirmed(ctx context.Context) error {
 func (c *Collector) PollGenericConfirmed(ctx context.Context) error {
 	confirmed := true
 	owned := false
-	return c.poll(ctx, storage.NodeFilter{Confirmed: &confirmed, Owned: &owned})
+	_, err := c.poll(ctx, storage.NodeFilter{Confirmed: &confirmed, Owned: &owned})
+	return err
 }
 
 // PollUnconfirmed checks all known unconfirmed placeholder nodes
@@ -1483,7 +1413,8 @@ func (c *Collector) PollGenericConfirmed(ctx context.Context) error {
 func (c *Collector) PollUnconfirmed(ctx context.Context) error {
 	confirmed := false
 	hasHistory := true
-	return c.poll(ctx, storage.NodeFilter{Confirmed: &confirmed, HasHealthChecks: &hasHistory})
+	_, err := c.poll(ctx, storage.NodeFilter{Confirmed: &confirmed, HasHealthChecks: &hasHistory})
+	return err
 }
 
 // PollNeverContacted checks all known nodes that have NEVER had a single
@@ -1522,7 +1453,8 @@ func (c *Collector) PollUnconfirmed(ctx context.Context) error {
 func (c *Collector) PollNeverContacted(ctx context.Context) error {
 	confirmed := false
 	hasHistory := false
-	return c.poll(ctx, storage.NodeFilter{Confirmed: &confirmed, HasHealthChecks: &hasHistory})
+	_, err := c.poll(ctx, storage.NodeFilter{Confirmed: &confirmed, HasHealthChecks: &hasHistory})
+	return err
 }
 
 // QueueSizes returns the current size of each of the four disjoint poll queues
@@ -1570,159 +1502,6 @@ func (c *Collector) QueueSizes(ctx context.Context) (ownedConfirmed, genericConf
 	return len(ownedConfirmedNodes), len(genericConfirmedNodes), len(unconfirmedNodes), len(neverContactedNodes), nil
 }
 
-// poll checks all nodes matching filter and, for those whose next-poll
-// time is due, dials each configured transport for that node. Shared by
-// PollOwnedConfirmed, PollGenericConfirmed, PollUnconfirmed, and
-// PollNeverContacted — all four call the same due/setNextPoll/dispatch/jitter logic, just over
-// a filtered node set each; per-node poll-interval selection
-// (pollInterval) is completely unaffected by this split, since it
-// already branches on n.PublicKey (and, for the never-contacted case,
-// on empty history) itself.
-//
-// The due()/setNextPoll() bookkeeping for every node runs sequentially,
-// single-threaded, in this same top-level loop, BEFORE any concurrent
-// dialing is dispatched below — so it needs no additional
-// synchronization beyond c.mu's existing per-key locking (see due/
-// setNextPoll), and each node's next-poll time is still set exactly
-// once per pass with no race, regardless of how the actual dials are
-// dispatched.
-//
-// Unlike before, the gRPC dial and the P2P dial for a given due node are
-// NOT dispatched through one shared errgroup/PollOnce call — they run
-// through TWO INDEPENDENT concurrency-bounded dispatchers:
-//
-//   - gRPC dials all share one errgroup.Group bounded to
-//     maxGRPCPollWorkers (50) simultaneous in-flight calls, exactly as
-//     the combined pool was bounded before this split.
-//   - P2P/onion dials are spread across shardCount independent
-//     errgroup.Groups (one per Tor-SOCKS-proxy shard — see
-//     P2PShardIndex/Sharded/p2pShardCount), each bounded to
-//     maxP2PWorkersPerShard (12) simultaneous in-flight calls. A given
-//     node's P2P dial is routed to shardGroups[P2PShardIndex(n.Address,
-//     shardCount)] — the EXACT same shard assignment c.P2PClient itself
-//     uses internally to pick its SOCKS proxy for that address (see
-//     p2pNodeClient.proxyForAddr) — so no more than
-//     maxP2PWorkersPerShard P2P dials are ever in flight against the
-//     SAME real Tor instance at once, regardless of how many total
-//     nodes are due across all shards combined; total P2P concurrency
-//     across all shards combined is maxP2PWorkersPerShard * shardCount.
-//
-// This split exists because a single local Tor SocksPort instance
-// saturates catastrophically anywhere near maxGRPCPollWorkers's former
-// value of 250 concurrent hidden-service circuit builds, even though
-// that concurrency is completely fine for gRPC dials — see
-// maxP2PWorkersPerShard's doc comment for the confirmed-live failure
-// mode this fixes.
-//
-// Each transport's health check is still recorded independently exactly
-// as before this split — see pollTransportOnce, shared by this dispatch
-// and by PollOnce — only the CONCURRENCY DISPATCH changes here, not the
-// per-node/per-transport recording semantics. PollOnce itself (the
-// exported function used by API poll-now/submission-approval call
-// sites) keeps its existing synchronous "call gRPC then P2P for one
-// node" contract completely unchanged — this restructure is specifically
-// about this BULK scheduled poll() loop's fan-out, not PollOnce's public
-// contract.
-//
-// dialJitter is applied per-worker, immediately before that worker's
-// own dial, rather than once for the whole batch — a single batch-wide
-// sleep would serialize away the entire concurrency benefit of the
-// worker pools; since gRPC and P2P now dispatch independently, a given
-// node's two transport dials (if both configured) each get their own
-// independent jitter delay rather than sharing one. Every dial error is
-// logged, never returned/aborted — one node's dial failing must never
-// affect any other node's dial in the same pass. Every g.Wait() return
-// value is intentionally discarded: every worker func always returns
-// nil (errors are logged inline instead), so none can ever itself
-// report an error.
-func (c *Collector) poll(ctx context.Context, filter storage.NodeFilter) error {
-	if c.Storage == nil {
-		return errors.New("collector: Storage is not configured")
-	}
-
-	nodes, err := c.Storage.ListNodes(ctx, filter)
-	if err != nil {
-		return fmt.Errorf("collector: list nodes: %w", err)
-	}
-
-	now := time.Now()
-
-	var grpcGroup errgroup.Group
-	grpcGroup.SetLimit(maxGRPCPollWorkers)
-
-	var walletHTTPGroup errgroup.Group
-	walletHTTPGroup.SetLimit(maxWalletHTTPPollWorkers)
-
-	shardCount := p2pShardCount(c.P2PClient)
-	shardGroups := make([]*errgroup.Group, shardCount)
-	for i := range shardGroups {
-		g := &errgroup.Group{}
-		g.SetLimit(maxP2PWorkersPerShard)
-		shardGroups[i] = g
-	}
-
-	for _, n := range nodes {
-		if !c.due(n.Address, now) {
-			continue
-		}
-		c.setNextPoll(n.Address, now.Add(c.pollInterval(ctx, n)))
-
-		n := n
-		if c.GRPCClient != nil {
-			grpcGroup.Go(func() error {
-				if jitter := c.dialJitter(); jitter > 0 {
-					time.Sleep(jitter)
-				}
-				if err := pollTransportOnce(ctx, c.GRPCClient, c.Storage, n, storage.ProbeSourceGRPC, c.OnPollResult); err != nil {
-					log.Printf("collector: poll %s (grpc): %v", n.Address, err)
-				}
-				return nil
-			})
-		}
-		if c.P2PClient != nil {
-			shardGroup := shardGroups[P2PShardIndex(n.Address, shardCount)]
-			shardGroup.Go(func() error {
-				if jitter := c.dialJitter(); jitter > 0 {
-					time.Sleep(jitter)
-				}
-				if err := pollTransportOnce(ctx, c.P2PClient, c.Storage, n, storage.ProbeSourceP2P, c.OnPollResult); err != nil {
-					log.Printf("collector: poll %s (p2p): %v", n.Address, err)
-				}
-				return nil
-			})
-		}
-		// WalletHTTPClient is additionally gated on n.WalletHTTPPort != nil here (not
-		// just inside pollWalletHTTPOnce) so that the overwhelming majority of nodes
-		// (which never have this field set -- see storage.Node.WalletHTTPPort's doc
-		// comment on the two narrow ways it CAN be set) never even get a goroutine
-		// dispatched for this transport, rather than dispatching one just to have it
-		// immediately skip. c.WalletHTTPEnabled is checked FIRST, ahead of both -- this
-		// is the mainnet-only feature gate (see that field's doc comment): when false,
-		// this transport is skipped for EVERY node, even one that already has a non-nil
-		// WalletHTTPPort (e.g. a leftover value from manual DB testing, or one this
-		// process itself wrote via OwnedWalletHTTPPorts while the flag was previously
-		// on) -- the flag gates the dial itself, not just whether the column can be set.
-		if c.WalletHTTPEnabled && c.WalletHTTPClient != nil && n.WalletHTTPPort != nil {
-			walletHTTPGroup.Go(func() error {
-				if jitter := c.dialJitter(); jitter > 0 {
-					time.Sleep(jitter)
-				}
-				if err := pollWalletHTTPTransportOnce(ctx, c.WalletHTTPClient, c.Storage, n, c.OnPollResult); err != nil {
-					log.Printf("collector: poll %s (wallet_http): %v", n.Address, err)
-				}
-				return nil
-			})
-		}
-	}
-
-	_ = grpcGroup.Wait()
-	_ = walletHTTPGroup.Wait()
-	for _, g := range shardGroups {
-		_ = g.Wait()
-	}
-	return nil
-}
-
 // PollResultFunc is an optional observer of each individual probe attempt PollOnce makes,
 // invoked once per configured transport (grpc/p2p) with probeSource and whether that probe
 // transport itself succeeded (client.GetInfo returned no error -- i.e. the node responded at
@@ -1741,11 +1520,11 @@ type PollResultFunc func(probeSource storage.ProbeSource, success bool)
 // submitted node) can trigger the same check-and-record logic without
 // waiting for the next scheduled poll pass.
 //
-// The returned error, if any, is a joined combination of errors from
-// recording the health checks (not from the probes themselves — a probe
+// The returned error, if any, combines cancellation and errors from
+// recording the health checks. A transport
 // error is expected/normal for an unreachable node and is itself recorded
-// as a Reachable: false row, not surfaced as an error here); it exists
-// purely so call sites can log a combined failure, not for control flow.
+// as a Reachable: false row. A canceled request provides no evidence
+// of the node's health and is omitted from both history and metrics.
 //
 // onResult is an OPTIONAL trailing PollResultFunc (variadic purely so existing callers, e.g.
 // internal/api's admin poll-now/submission-approval call sites, keep compiling unchanged with
@@ -1802,7 +1581,7 @@ func PollOnce(ctx context.Context, grpcClient, p2pClient, walletHTTPClient NodeC
 func pollTransportOnce(ctx context.Context, client NodeClient, store storage.Store, node storage.Node, probeSource storage.ProbeSource, observe PollResultFunc) error {
 	success, skip, err := pollOnceWithSource(ctx, client, store, node, probeSource)
 	if skip {
-		return nil
+		return err
 	}
 	if observe != nil {
 		observe(probeSource, success)
@@ -1846,7 +1625,16 @@ func pollTransportOnce(ctx context.Context, client NodeClient, store storage.Sto
 // is no real-world case where GetInfo succeeds with Reachable: false today, but this return
 // value tracks the GetInfo err itself rather than assuming that equivalence holds forever).
 func pollOnceWithSource(ctx context.Context, client NodeClient, store storage.Store, node storage.Node, probeSource storage.ProbeSource) (success bool, skip bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, true, err
+	}
 	info, err := client.GetInfo(ctx, node.Address)
+	if ctx.Err() != nil {
+		return false, true, ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) {
+		return false, true, err
+	}
 	if err != nil {
 		if errors.Is(err, ErrGRPCAddressUnknown) {
 			return false, true, nil
@@ -1891,7 +1679,7 @@ func pollOnceWithSource(ctx context.Context, client NodeClient, store storage.St
 func pollWalletHTTPTransportOnce(ctx context.Context, client NodeClient, store storage.Store, node storage.Node, observe PollResultFunc) error {
 	success, skip, err := pollWalletHTTPOnce(ctx, client, store, node)
 	if skip {
-		return nil
+		return err
 	}
 	if observe != nil {
 		observe(storage.ProbeSourceWalletHTTP, success)
@@ -1926,7 +1714,16 @@ func pollWalletHTTPOnce(ctx context.Context, client NodeClient, store storage.St
 		return false, true, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return false, true, err
+	}
 	info, err := client.GetInfo(ctx, target)
+	if ctx.Err() != nil {
+		return false, true, ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) {
+		return false, true, err
+	}
 	if err != nil {
 		return false, false, store.RecordHealthCheck(ctx, storage.HealthCheckInput{
 			NodeID:      node.ID,
@@ -1964,108 +1761,8 @@ func walletHTTPTarget(node storage.Node) (string, bool) {
 	return net.JoinHostPort(host, strconv.Itoa(*node.WalletHTTPPort)), true
 }
 
-// collectorLikelyDead delegates to storage.IsLikelyDead (see that
-// function's doc comment for the full "3+ probes, zero successes"
-// heuristic and rationale) -- kept as a thin wrapper, rather than calling
-// storage.IsLikelyDead directly at every call site below, purely so this
-// file's existing doc comments/call sites didn't need to change name.
-// Previously this duplicated web.go's computeLikelyDead's logic inline
-// (internal/collector must not import internal/web, wrong direction in
-// the package dependency graph); both now share storage.IsLikelyDead
-// instead of two independently-maintained copies of the same "most
-// recent 3, all failed" windowing logic.
-func collectorLikelyDead(history []storage.HealthCheck) bool {
-	return storage.IsLikelyDead(history)
-}
-
-// pollInterval returns the poll cadence for n based on whether it is an
-// unconfirmed placeholder node or tagged pool-owned.
-//
-// Unconfirmed placeholder nodes (n.PublicKey == nil) go through an
-// escalating age-based checkpoint schedule BEFORE the likely-dead check
-// is ever consulted:
-//
-//   - age < NewNodeCheckpoint1 (15min since n.FirstSeen): next poll lands
-//     at the 15min mark.
-//   - age < NewNodeCheckpoint2 (30min): next poll lands at the 30min mark.
-//   - age < NewNodeCheckpoint3 (60min): next poll lands at the 60min mark.
-//   - age >= NewNodeCheckpoint3: falls through to the existing
-//     collectorLikelyDead-gated logic below.
-//
-// IMPORTANT, DELIBERATE PRECEDENCE RULE: the age-based checkpoint
-// schedule is checked FIRST and takes priority over collectorLikelyDead
-// for a node's first hour, even if that node already has 3+ failed probes
-// in its history. That is, a node younger than NewNodeCheckpoint3 never
-// gets PollIntervalLikelyDead, no matter how many times it has failed —
-// it stays on the checkpoint schedule until the full hour has elapsed.
-// This is intentional (confirmed with stakeholders), not an oversight: a
-// brand-new node deserves its full run of close-together checkpoint
-// probes before being written off as likely-dead. collectorLikelyDead is
-// only ever consulted once age >= NewNodeCheckpoint3, i.e. once all three
-// checkpoints have passed while the node is still unconfirmed.
-//
-// Once past all three checkpoints, an unconfirmed node is checked against
-// collectorLikelyDead exactly as before: 3+ consecutive failed probes
-// with zero successes backs it off to PollIntervalLikelyDead instead of
-// the normal PollIntervalUnconfirmed cadence (see PollIntervalLikelyDead's
-// doc comment for the rationale). A node with ZERO history at all (never
-// once probed — see PollIntervalNeverContacted's doc comment) gets
-// PollIntervalNeverContacted instead — collectorLikelyDead can't
-// meaningfully apply to it (it needs 3+ entries), and this is exactly the
-// never-contacted case PollNeverContacted's own faster tick cadence
-// exists to get ahead of. On a GetNodeHistory error, this falls back to
-// PollIntervalUnconfirmed (fail safe: a transient DB error must not
-// over-penalize a node's poll cadence) and logs the error.
-//
-// Confirmed nodes (n.PublicKey != nil) are completely unaffected by any of
-// the above: neither the checkpoint schedule nor GetNodeHistory/
-// collectorLikelyDead is ever consulted for them — a node graduates out
-// of both the instant it confirms, by construction, since that flips it
-// onto this else branch on the very next pollInterval call. Their cadence
-// is exactly isPoolOwned's PollIntervalPoolOwned / PollIntervalGeneric
-// choice, as before.
-func (c *Collector) pollInterval(ctx context.Context, n storage.Node) time.Duration {
-	if n.PublicKey == nil {
-		age := time.Since(n.FirstSeen)
-		switch {
-		case age < NewNodeCheckpoint1:
-			return NewNodeCheckpoint1 - age
-		case age < NewNodeCheckpoint2:
-			return NewNodeCheckpoint2 - age
-		case age < NewNodeCheckpoint3:
-			return NewNodeCheckpoint3 - age
-		}
-
-		history, err := c.Storage.GetNodeHistory(ctx, n.ID, 3)
-		if err != nil {
-			log.Printf("collector: get node history for %s: %v", n.Address, err)
-			return PollIntervalUnconfirmed
-		}
-		if len(history) == 0 {
-			// Past all three checkpoints (age-based) but still zero
-			// health-check rows at all: this is the never-contacted
-			// case (see PollIntervalNeverContacted's doc comment) --
-			// poll backlog, not node age, is why it hasn't been probed
-			// yet. collectorLikelyDead needs 3+ history entries to
-			// conclude anything, so it's not even reachable here; skip
-			// straight to the dedicated constant instead of falling
-			// through to the (numerically identical, for now)
-			// PollIntervalUnconfirmed default below.
-			return PollIntervalNeverContacted
-		}
-		if collectorLikelyDead(history) {
-			return PollIntervalLikelyDead
-		}
-		return PollIntervalUnconfirmed
-	}
-	if isPoolOwned(n) {
-		return PollIntervalPoolOwned
-	}
-	return PollIntervalGeneric
-}
-
 // discoveryInterval returns the discovery-walk cooldown for n based on
-// whether it is tagged pool-owned, mirroring pollInterval.
+// whether it is tagged pool-owned, mirroring pollDelay.
 func (c *Collector) discoveryInterval(n storage.Node) time.Duration {
 	if isPoolOwned(n) {
 		return DiscoveryIntervalPoolOwned
@@ -2134,44 +1831,4 @@ func HasOwnerTag(n storage.Node) bool {
 	}
 	s, ok := v.(string)
 	return ok && s != ""
-}
-
-func (c *Collector) due(addr string, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	next, ok := c.nextPoll[addr]
-	if !ok {
-		return true
-	}
-	return !now.Before(next)
-}
-
-func (c *Collector) setNextPoll(addr string, t time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextPoll[addr] = t
-}
-
-// dueForDiscovery reports whether the cooldown for the given
-// discoveryCooldownKey has elapsed (or it has never been discovery-walked
-// before), mirroring due.
-func (c *Collector) dueForDiscovery(key string, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	next, ok := c.nextDiscovery[key]
-	if !ok {
-		return true
-	}
-	return !now.Before(next)
-}
-
-// setNextDiscovery records the next discovery-walk due time for the given
-// discoveryCooldownKey, mirroring setNextPoll. It is guarded by the same
-// c.mu as nextPoll — both maps belong to the same Collector and none of
-// Discover, PollOwnedConfirmed, PollGenericConfirmed, or PollUnconfirmed need to hold the lock for
-// long, so a second mutex would add no real benefit.
-func (c *Collector) setNextDiscovery(key string, t time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextDiscovery[key] = t
 }
