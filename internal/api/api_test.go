@@ -2994,26 +2994,8 @@ func TestNodesMapEndpointEmpty(t *testing.T) {
 	}
 }
 
-// countingStatsStore wraps a real storage.Store (from newTestStore),
-// counting every call to the methods handleStats' underlying
-// FetchNodeCounts/NetworkHeight work actually issues against the DB —
-// mirroring cmd/netmap/metrics_test.go's unreachableStore fake-store
-// pattern (embed the real storage.Store, override only the methods a
-// test cares about, delegate everything else) rather than inventing a
-// new mock style. queries is incremented once per call to ListNodes,
-// ListNodeAddressesForNodes, CountNodes (FetchConfirmed24h's query), or
-// NetworkHeight — a cache hit in handleStats must never call any of
-// these, so asserting the query count stays unchanged across a second
-// request within the TTL window proves the DB was only ever touched by
-// the first (cache-miss) request.
-//
-// block/blocked (both nil by default -- every EXISTING use of this
-// type leaves them unset and is completely unaffected) let
-// TestStatsEndpointConcurrentCacheMissesAreCoalesced below hold a
-// single "slow recompute" open deliberately: if block is non-nil,
-// ListNodes closes blocked (exactly once, signaling "the slow
-// recompute has genuinely started") and then blocks until block itself
-// is closed, before delegating to the real store.
+// countingStatsStore tracks each stats refresh query. The optional block
+// holds a real summary read open while concurrent cache clients arrive.
 type countingStatsStore struct {
 	storage.Store
 	queries atomic.Int32
@@ -3023,7 +3005,7 @@ type countingStatsStore struct {
 	blockedOnce sync.Once
 }
 
-func (c *countingStatsStore) ListNodes(ctx context.Context, filter storage.NodeFilter) ([]storage.Node, error) {
+func (c *countingStatsStore) VisitNodeCapabilities(ctx context.Context, visit func(storage.DiscoverySource, bool, []string)) error {
 	c.queries.Add(1)
 	if c.block != nil {
 		c.blockedOnce.Do(func() {
@@ -3033,12 +3015,7 @@ func (c *countingStatsStore) ListNodes(ctx context.Context, filter storage.NodeF
 		})
 		<-c.block
 	}
-	return c.Store.ListNodes(ctx, filter)
-}
-
-func (c *countingStatsStore) ListNodeAddressesForNodes(ctx context.Context, nodeIDs []uuid.UUID) (map[uuid.UUID][]storage.NodeAddress, error) {
-	c.queries.Add(1)
-	return c.Store.ListNodeAddressesForNodes(ctx, nodeIDs)
+	return c.Store.VisitNodeCapabilities(ctx, visit)
 }
 
 func (c *countingStatsStore) CountNodes(ctx context.Context, filter storage.NodeFilter) (int, error) {
@@ -3084,15 +3061,8 @@ func getStats(t *testing.T, srv *httptest.Server) statsResponseForTest {
 	return got
 }
 
-// TestStatsEndpointCacheHitWithinTTL asserts two GET /v1/stats calls
-// within the cache's TTL window return identical JSON AND the
-// underlying store is queried the exact same number of times after the
-// second call as after the first — the whole point of the cache: a
-// second request inside the TTL window must serve the cached response
-// with zero additional DB calls (handleStats' single computation issues
-// several underlying store method calls -- ListNodes,
-// ListNodeAddressesForNodes, CountNodes, NetworkHeight -- so "queried
-// once" here means once per request, not literally one call in total).
+// TestStatsEndpointCacheHitWithinTTL asserts a second request returns
+// identical JSON with no additional summary, count or height reads.
 func TestStatsEndpointCacheHitWithinTTL(t *testing.T) {
 	realStore := newTestStore(t)
 	ctx := context.Background()
@@ -3187,30 +3157,9 @@ func getStatsErr(srv *httptest.Server) (statsResponseForTest, error) {
 	return got, nil
 }
 
-// TestStatsEndpointConcurrentCacheMissesAreCoalesced is this fix's
-// hard, non-optional regression-test requirement: it proves N (20)
-// concurrent GET /v1/stats requests that all land during the SAME
-// slow, in-flight first-ever recompute trigger exactly ONE underlying
-// store.ListNodes call (and, transitively, exactly one full
-// FetchNodeCounts+NetworkHeight recompute), not N -- i.e. that
-// BackgroundCache's lazily-started background goroutine, not any of
-// the N concurrent HTTP requests, is the sole owner of that recompute.
-// This is the structural fix for the live-reproduced prod incident
-// documented on api.DefaultStatsCacheTTL: a SIGQUIT goroutine dump
-// showed exactly this shape (12 concurrent GET /v1/stats requests, all
-// missing the old on-demand, non-deduplicated statsCache at once, each
-// independently recomputing and holding its own whole-population
-// result set in memory simultaneously).
-//
-// Proof this fails against the pre-fix code: reverting internal/api's
-// statsCache/handleStats back to the plain get()/set() TTL cache (no
-// deduplication -- the code this branch's parent commit, 790f4e9, shipped
-// with) against this exact same test reliably yields a final query
-// count of 4*N (80), not 4, because each of the N concurrently-blocked
-// requests independently calls FetchNodeCounts+NetworkHeight once
-// released -- confirmed by hand while writing this test, per this
-// dispatch's hard requirement to prove the regression test actually
-// catches the bug it claims to.
+// TestStatsEndpointConcurrentCacheMissesAreCoalesced proves concurrent
+// cold requests share a single refresh. Independent recomputations under
+// this traffic pattern previously saturated the pool during restarts.
 func TestStatsEndpointConcurrentCacheMissesAreCoalesced(t *testing.T) {
 	realStore := newTestStore(t)
 	ctx := context.Background()
@@ -3237,14 +3186,14 @@ func TestStatsEndpointConcurrentCacheMissesAreCoalesced(t *testing.T) {
 		defer wg.Done()
 		// This first request is the one that lazily starts
 		// BackgroundCache's background goroutine (see
-		// BackgroundCache.Get) and, via countingStatsStore.ListNodes,
+		// BackgroundCache.Get) and, via countingStatsStore.VisitNodeCapabilities,
 		// blocks on <-block below -- holding the "slow recompute"
 		// open for every other request fired below to land on top
 		// of.
 		results[0], errs[0] = getStatsErr(srv)
 	}()
 
-	// Wait until that first request's ListNodes call has genuinely
+	// Wait until that first request's VisitNodeCapabilities call has genuinely
 	// entered its blocking read (not just "the goroutine was
 	// scheduled") before firing the rest, so this test deterministically
 	// exercises "N requests landing during one in-flight recompute"
@@ -3252,7 +3201,7 @@ func TestStatsEndpointConcurrentCacheMissesAreCoalesced(t *testing.T) {
 	select {
 	case <-blocked:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the first request's underlying ListNodes call to start blocking")
+		t.Fatal("timed out waiting for the first request's underlying VisitNodeCapabilities call to start blocking")
 	}
 
 	for i := 1; i < n; i++ {
@@ -3279,15 +3228,10 @@ func TestStatsEndpointConcurrentCacheMissesAreCoalesced(t *testing.T) {
 		}
 	}
 
-	// FetchNodeCounts issues ListNodes + ListNodeAddressesForNodes +
-	// CountNodes (FetchConfirmed24h), plus handleStats' own separate
-	// NetworkHeight call -- 4 underlying store calls per full
-	// recompute. Asserting exactly 4 (not 4*n) is the crux of this
-	// test: it proves every one of the n concurrent requests above
-	// was served by the exact same single recompute, not n
-	// independent ones.
-	if got := counting.queries.Load(); got != 4 {
-		t.Errorf("underlying store was queried %d times total across %d concurrent requests all landing during the same in-flight recompute, want exactly 4 (one full recompute -- ListNodes+ListNodeAddressesForNodes+CountNodes+NetworkHeight -- shared by all %d requests, not %d independent ones)", got, n, n, n)
+	// A refresh streams capabilities, counts recently confirmed nodes
+	// and fetches network height, regardless of the number of callers.
+	if got := counting.queries.Load(); got != 3 {
+		t.Errorf("got %d store calls across %d concurrent requests, want 3 for one refresh", got, n)
 	}
 
 	for i, r := range results {

@@ -1776,38 +1776,23 @@ func TestFullNetworkSummaryCounts(t *testing.T) {
 	}
 }
 
-// countingWebStore wraps a real storage.Store (from newTestStore),
-// counting every call to ListNodes made with a bare, zero-value
-// storage.NodeFilter{} (wholePopulationListNodes) — the exact,
-// distinctively-shaped query buildNodeTableData's
-// computeWholePopulationCounts issues, and never the paginated
-// LIMIT/OFFSET/ReachableSince-filtered ListNodes call GET / and
-// GET /network also both issue on every request regardless of cache
-// state — plus every call to ListNodeAddressesForNodes
-// (addrsForNodesCalls), which after this change is ONLY ever called
-// from computeWholePopulationCounts (a cache hit reuses the cached
-// addrsByNode map for row rendering instead of a second, page-scoped
-// call), so counting it unconditionally is equivalent to counting only
-// the whole-population one. It also counts every call to NetworkHeight
-// (networkHeightCalls) — after extending dashboardCountsCache to cover
-// NetworkHeight too, this is ONLY ever called from buildNodeTableData
-// on a cache miss/expiry, same as the two above. A cache hit in
-// buildNodeTableData must never call any of these three, so asserting
-// these counts stay unchanged across a second request within the TTL
-// window proves the DB was only ever touched by the first (cache-miss)
-// request — mirrors internal/api/api_test.go's countingStatsStore
-// fake-store pattern (embed the real storage.Store, override only the
-// methods a test cares about, delegate everything else).
+// countingWebStore distinguishes background population summaries from
+// request-scoped rendering. A dashboard should never list unpaged nodes.
 type countingWebStore struct {
 	storage.Store
-	wholePopulationListNodes atomic.Int32
-	addrsForNodesCalls       atomic.Int32
-	networkHeightCalls       atomic.Int32
+	capabilityCalls    atomic.Int32
+	addrsForNodesCalls atomic.Int32
+	networkHeightCalls atomic.Int32
+}
+
+func (c *countingWebStore) VisitNodeCapabilities(ctx context.Context, visit func(storage.DiscoverySource, bool, []string)) error {
+	c.capabilityCalls.Add(1)
+	return c.Store.VisitNodeCapabilities(ctx, visit)
 }
 
 func (c *countingWebStore) ListNodes(ctx context.Context, filter storage.NodeFilter) ([]storage.Node, error) {
-	if filter == (storage.NodeFilter{}) {
-		c.wholePopulationListNodes.Add(1)
+	if filter.Limit <= 0 {
+		return nil, fmt.Errorf("unexpected unpaged ListNodes(%+v)", filter)
 	}
 	return c.Store.ListNodes(ctx, filter)
 }
@@ -1834,15 +1819,8 @@ func seedCountedNode(t *testing.T, store storage.Store, addrSuffix string) {
 	}
 }
 
-// TestDashboardCountsCacheHitWithinTTL asserts two GET / requests
-// within the cache's TTL window return byte-identical whole-population
-// summary counts AND the underlying store's whole-population
-// ListNodes/ListNodeAddressesForNodes/NetworkHeight calls are NOT
-// reissued on the second request — the whole point of the cache: a
-// second request inside the TTL window must serve the cached counts
-// (addrsByNode, and NetworkHeight result) with zero additional
-// whole-population DB calls, while the paginated row fetch itself
-// still runs every time (untouched by this cache).
+// TestDashboardCountsCacheHitWithinTTL checks that only one population
+// summary is fetched and empty pages never trigger an address read.
 func TestDashboardCountsCacheHitWithinTTL(t *testing.T) {
 	realStore := newTestStore(t)
 	seedCountedNode(t, realStore, "1")
@@ -1857,14 +1835,14 @@ func TestDashboardCountsCacheHitWithinTTL(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET / status = %d, want %d", status, http.StatusOK)
 	}
-	afterFirstListNodes := counting.wholePopulationListNodes.Load()
+	afterFirstCapabilities := counting.capabilityCalls.Load()
 	afterFirstAddrs := counting.addrsForNodesCalls.Load()
 	afterFirstNetworkHeight := counting.networkHeightCalls.Load()
-	if afterFirstListNodes == 0 {
-		t.Fatalf("underlying store's whole-population ListNodes was never called for the first (cache-miss) request")
+	if afterFirstCapabilities == 0 {
+		t.Fatalf("underlying store's VisitNodeCapabilities was never called for the first (cache-miss) request")
 	}
-	if afterFirstAddrs == 0 {
-		t.Fatalf("underlying store's ListNodeAddressesForNodes was never called for the first (cache-miss) request")
+	if afterFirstAddrs != 0 {
+		t.Fatalf("empty page and background summary unexpectedly batched full address records %d times", afterFirstAddrs)
 	}
 	if afterFirstNetworkHeight == 0 {
 		t.Fatalf("underlying store's NetworkHeight was never called for the first (cache-miss) request")
@@ -1878,8 +1856,8 @@ func TestDashboardCountsCacheHitWithinTTL(t *testing.T) {
 	if first != second {
 		t.Errorf("first body != second body, want identical (both should render from the same cached counts)")
 	}
-	if got := counting.wholePopulationListNodes.Load(); got != afterFirstListNodes {
-		t.Errorf("whole-population ListNodes call count changed from %d to %d after a second request within the TTL window, want unchanged (cache hit)", afterFirstListNodes, got)
+	if got := counting.capabilityCalls.Load(); got != afterFirstCapabilities {
+		t.Errorf("VisitNodeCapabilities call count changed from %d to %d after a second request within the TTL window, want unchanged (cache hit)", afterFirstCapabilities, got)
 	}
 	if got := counting.addrsForNodesCalls.Load(); got != afterFirstAddrs {
 		t.Errorf("ListNodeAddressesForNodes call count changed from %d to %d after a second request within the TTL window, want unchanged (cache hit)", afterFirstAddrs, got)
@@ -1911,10 +1889,10 @@ func TestDashboardCountsCacheExpiresAfterTTL(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET /network status = %d, want %d", status, http.StatusOK)
 	}
-	afterFirst := counting.wholePopulationListNodes.Load()
+	afterFirst := counting.capabilityCalls.Load()
 	afterFirstNetworkHeight := counting.networkHeightCalls.Load()
 	if afterFirst == 0 {
-		t.Fatalf("underlying store's whole-population ListNodes was never called for the first (cache-miss) request")
+		t.Fatalf("underlying store's VisitNodeCapabilities was never called for the first (cache-miss) request")
 	}
 	if afterFirstNetworkHeight == 0 {
 		t.Fatalf("underlying store's NetworkHeight was never called for the first (cache-miss) request")
@@ -1931,9 +1909,9 @@ func TestDashboardCountsCacheExpiresAfterTTL(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET /network (second) status = %d, want %d", status, http.StatusOK)
 	}
-	afterSecond := counting.wholePopulationListNodes.Load()
+	afterSecond := counting.capabilityCalls.Load()
 	if afterSecond <= afterFirst {
-		t.Errorf("whole-population ListNodes call count unchanged (%d) after TTL expiry, want > %d (a fresh query must have been issued)", afterSecond, afterFirst)
+		t.Errorf("VisitNodeCapabilities call count unchanged (%d) after TTL expiry, want > %d (a fresh query must have been issued)", afterSecond, afterFirst)
 	}
 	if got := counting.networkHeightCalls.Load(); got <= afterFirstNetworkHeight {
 		t.Errorf("NetworkHeight call count unchanged (%d) after TTL expiry, want > %d (a fresh query must have been issued)", got, afterFirstNetworkHeight)
@@ -1966,10 +1944,10 @@ func TestDashboardAndNetworkShareCountsCache(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET / status = %d, want %d", status, http.StatusOK)
 	}
-	afterDashboard := counting.wholePopulationListNodes.Load()
+	afterDashboard := counting.capabilityCalls.Load()
 	afterDashboardNetworkHeight := counting.networkHeightCalls.Load()
 	if afterDashboard == 0 {
-		t.Fatalf("underlying store's whole-population ListNodes was never called for GET / (cache-miss)")
+		t.Fatalf("underlying store's VisitNodeCapabilities was never called for GET / (cache-miss)")
 	}
 	if afterDashboardNetworkHeight == 0 {
 		t.Fatalf("underlying store's NetworkHeight was never called for GET / (cache-miss)")
@@ -1979,10 +1957,10 @@ func TestDashboardAndNetworkShareCountsCache(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET /network status = %d, want %d", status, http.StatusOK)
 	}
-	afterNetwork := counting.wholePopulationListNodes.Load()
+	afterNetwork := counting.capabilityCalls.Load()
 
 	if afterNetwork != afterDashboard {
-		t.Errorf("whole-population ListNodes call count changed from %d to %d after GET /network within the TTL window, want unchanged (shared cache entry populated by GET /)", afterDashboard, afterNetwork)
+		t.Errorf("VisitNodeCapabilities call count changed from %d to %d after GET /network within the TTL window, want unchanged (shared cache entry populated by GET /)", afterDashboard, afterNetwork)
 	}
 	if got := counting.networkHeightCalls.Load(); got != afterDashboardNetworkHeight {
 		t.Errorf("NetworkHeight call count changed from %d to %d after GET /network within the TTL window, want unchanged (shared cache entry populated by GET /)", afterDashboardNetworkHeight, got)

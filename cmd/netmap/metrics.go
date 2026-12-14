@@ -14,9 +14,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/google/uuid"
-
-	"github.com/Jagtech-Services/go-tari-netmap/internal/api"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/collector"
 	"github.com/Jagtech-Services/go-tari-netmap/internal/storage"
 )
@@ -59,9 +56,8 @@ import (
 //     queue="confirmed" or queue="unconfirmed" -- those label values no longer exist; see
 //     queueBacklog's doc comment.
 //   - netmap_<network>_collector_known_nodes{discovery_source} -- whole-population known-node
-//     counts by discovery_source (p2p|registry|both), reusing api.FetchNodeCounts -- the exact
-//     same query/computation GET /api/v1/stats and the HTML dashboard's summary cards already
-//     use, per BRIEF5.md's "reuse that logic/those queries rather than writing new ones".
+//     counts by discovery_source (p2p|registry|both), aggregated in the same
+//     database snapshot as the queue sizes.
 //   - netmap_<network>_collector_db_up -- 1/0 store.Ping reachability gauge.
 //   - netmap_<network>_api_http_requests_total{method,route,status} /
 //     netmap_<network>_api_http_request_duration_seconds{method,route} -- a small manual
@@ -88,20 +84,12 @@ func validateNetmapNetwork(network string) error {
 	return nil
 }
 
-// metricsQueryTimeout bounds every individual storage.Store query netmapMetrics.refresh makes
-// (CountNodes x3, plus api.FetchNodeCounts' own ListNodes/ListNodeAddressesForNodes round
-// trip) -- refresh runs on its own periodic background ticker (see run()), completely
-// independent of any live HTTP request, so a slow/wedged Postgres pool here must never hang
-// that goroutine indefinitely.
+// metricsQueryTimeout bounds the ping and the aggregate separately, so a
+// slow database cannot stall the background refresher indefinitely.
 const metricsQueryTimeout = 10 * time.Second
 
-// metricsRefreshInterval is how often run()'s background ticker calls netmapMetrics.refresh to
-// update the DB-derived gauges (queueBacklog, knownNodes, dbUp). These are deliberately NOT
-// computed live inside the /metrics handler itself (unlike cmd/netmap-p2p-responder's
-// /healthz, which does call store.Ping live on every request) -- a Prometheus scrape hitting
-// this endpoint must never block on a handful of ListNodes/CountNodes queries against
-// potentially tens of thousands of tracked nodes; polling on a fixed cadence in the background
-// instead means a scrape only ever reads already-computed gauge values.
+// metricsRefreshInterval controls the background refresher. Prometheus
+// scrapes only read already-computed gauges and never query the database.
 const metricsRefreshInterval = 30 * time.Second
 
 // netmapMetrics holds this process' own dedicated Prometheus metrics -- see this file's own
@@ -144,16 +132,15 @@ type netmapMetrics struct {
 	//     on the normal/checkpoint cadence.
 	//   - queue="unconfirmed_likely_dead": unconfirmed nodes that ARE currently classified
 	//     likely-dead by that exact same storage.IsLikelyDead heuristic internal/collector's
-	//     own pollInterval uses to back a node off to PollIntervalLikelyDead -- reused here
-	//     rather than reimplemented, via GetNodeHistoryForNodes' batch classification (see
-	//     refresh below).
+	//     own pollInterval uses to back a node off to PollIntervalLikelyDead.
+	//     CollectorCounts applies the same three-check rule in SQL.
 	// The old queue="confirmed" and queue="unconfirmed" label values no longer exist at all --
 	// any existing Grafana panel keyed on either will show no data and needs updating to
 	// sum/select the respective new label values instead. never_contacted is unchanged.
 	queueBacklog *prometheus.GaugeVec
 
 	// knownNodes is the whole-population known-node count by discovery_source
-	// (p2p|registry|both), reusing api.FetchNodeCounts/api.NodeCounts -- the exact same
+	// (p2p|registry|both), using the same discovery-source breakdown as the
 	// numbers already shown on the HTML dashboard and GET /api/v1/stats. Updated
 	// periodically by refresh, not live per-scrape.
 	knownNodes *prometheus.GaugeVec
@@ -252,6 +239,12 @@ func metricsResultLabel(success bool) string {
 	return "failure"
 }
 
+// metricsStore limits the refresher to a ping and one aggregate query.
+type metricsStore interface {
+	Ping(context.Context) error
+	CollectorCounts(context.Context) (storage.CollectorCounts, error)
+}
+
 // refresh updates every DB-derived gauge (queueBacklog, knownNodes, dbUp) via fresh
 // storage.Store queries. Called periodically from run()'s own background ticker (see
 // metricsRefreshInterval) -- never from the /metrics handler itself, so a Prometheus scrape
@@ -262,7 +255,7 @@ func metricsResultLabel(success bool) string {
 // queries (they would almost certainly fail too, against the same wedged/unreachable pool) --
 // the other gauges simply keep their last-known-good values until the next successful refresh,
 // rather than being zeroed out and misreported as "genuinely empty".
-func (m *netmapMetrics) refresh(ctx context.Context, store storage.Store) {
+func (m *netmapMetrics) refresh(ctx context.Context, store metricsStore) {
 	pingCtx, cancel := context.WithTimeout(ctx, metricsQueryTimeout)
 	defer cancel()
 	if err := store.Ping(pingCtx); err != nil {
@@ -275,109 +268,27 @@ func (m *netmapMetrics) refresh(ctx context.Context, store storage.Store) {
 	queryCtx, cancel2 := context.WithTimeout(ctx, metricsQueryTimeout)
 	defer cancel2()
 
-	// The CountNodes filters below are deliberately identical to
-	// collector.PollOwnedConfirmed/PollGenericConfirmed's own NodeFilter construction (see
-	// internal/collector/collector.go) -- these ARE the collector's owned/generic confirmed
-	// poll queues, just counted rather than listed-and-dialed. unconfirmed's backlog (split
-	// into unconfirmed_active/unconfirmed_likely_dead below) and never_contacted's CountNodes
-	// are likewise deliberately identical to collector.PollUnconfirmed/PollNeverContacted's own
-	// NodeFilter construction.
-	confirmed := true
-	owned := true
-	if n, err := store.CountNodes(queryCtx, storage.NodeFilter{Confirmed: &confirmed, Owned: &owned}); err != nil {
-		log.Printf("netmap: metrics refresh: count owned-confirmed nodes: %v", err)
-	} else {
-		m.queueBacklog.WithLabelValues("confirmed_owned").Set(float64(n))
-	}
-
-	notOwned := false
-	if n, err := store.CountNodes(queryCtx, storage.NodeFilter{Confirmed: &confirmed, Owned: &notOwned}); err != nil {
-		log.Printf("netmap: metrics refresh: count generic-confirmed nodes: %v", err)
-	} else {
-		m.queueBacklog.WithLabelValues("confirmed_generic").Set(float64(n))
-	}
-
-	// The two blocks below (unconfirmed's backlog split + never_contacted's CountNodes) are
-	// deliberately identical to collector.PollUnconfirmed/PollNeverContacted's own NodeFilter
-	// construction (see internal/collector/collector.go) -- these ARE the collector's poll
-	// queues, just counted/classified rather than listed-and-dialed.
-	unconfirmed := false
-	if err := m.refreshUnconfirmedQueueBacklog(queryCtx, store); err != nil {
-		log.Printf("netmap: metrics refresh: unconfirmed queue backlog: %v", err)
-	}
-
-	noHistory := false
-	if n, err := store.CountNodes(queryCtx, storage.NodeFilter{Confirmed: &unconfirmed, HasHealthChecks: &noHistory}); err != nil {
-		log.Printf("netmap: metrics refresh: count never-contacted nodes: %v", err)
-	} else {
-		m.queueBacklog.WithLabelValues("never_contacted").Set(float64(n))
-	}
-
-	counts, err := api.FetchNodeCounts(queryCtx, store)
+	// All eight gauges reflect one database snapshot. An aggregate failure
+	// leaves the last complete sample intact, even if the ping succeeded.
+	counts, err := store.CollectorCounts(queryCtx)
 	if err != nil {
-		log.Printf("netmap: metrics refresh: fetch node counts: %v", err)
+		log.Printf("netmap: metrics refresh: %v", err)
 		return
 	}
+	m.queueBacklog.WithLabelValues("confirmed_owned").Set(float64(counts.ConfirmedOwned))
+	m.queueBacklog.WithLabelValues("confirmed_generic").Set(float64(counts.ConfirmedGeneric))
+	m.queueBacklog.WithLabelValues("never_contacted").Set(float64(counts.NeverContacted))
+	m.queueBacklog.WithLabelValues("unconfirmed_active").Set(float64(counts.UnconfirmedActive))
+	m.queueBacklog.WithLabelValues("unconfirmed_likely_dead").Set(float64(counts.UnconfirmedLikelyDead))
 	m.knownNodes.WithLabelValues("p2p").Set(float64(counts.P2P))
 	m.knownNodes.WithLabelValues("registry").Set(float64(counts.Registry))
 	m.knownNodes.WithLabelValues("both").Set(float64(counts.Both))
 }
 
-// likelyDeadHistoryLimit is the number of most-recent health-check rows fetched per
-// unconfirmed node in refreshUnconfirmedQueueBacklog to classify it via storage.IsLikelyDead --
-// exactly 3, matching that heuristic's own "most recent 3, all failed" windowing requirement
-// (see internal/collector/collector.go's identical GetNodeHistory(ctx, n.ID, 3) call in
-// pollInterval).
-const likelyDeadHistoryLimit = 3
-
-// refreshUnconfirmedQueueBacklog is queueBacklog's unconfirmed_active/unconfirmed_likely_dead
-// half of refresh (see queueBacklog's own doc comment for the full "why split it" rationale
-// and the breaking-change note). It lists every unconfirmed node with at least one
-// health-check row (Confirmed: false, HasHealthChecks: true -- the exact same NodeFilter the
-// old, single "unconfirmed" gauge used, and the same filter internal/collector's
-// PollUnconfirmed uses for its own poll queue), then classifies each one into
-// unconfirmed_active vs unconfirmed_likely_dead via storage.IsLikelyDead applied to that
-// node's most recent likelyDeadHistoryLimit health checks -- fetched in one batched
-// GetNodeHistoryForNodes call, not one GetNodeHistory call per node, since production scale
-// here is tens of thousands of nodes. This reuses the EXACT same heuristic
-// internal/collector's own pollInterval/collectorLikelyDead consults to decide a node's poll
-// cadence (both now call storage.IsLikelyDead), rather than a second, possibly-drifting
-// reimplementation.
-func (m *netmapMetrics) refreshUnconfirmedQueueBacklog(ctx context.Context, store storage.Store) error {
-	unconfirmed := false
-	hasHistory := true
-	nodes, err := store.ListNodes(ctx, storage.NodeFilter{Confirmed: &unconfirmed, HasHealthChecks: &hasHistory})
-	if err != nil {
-		return fmt.Errorf("list unconfirmed nodes with history: %w", err)
-	}
-
-	nodeIDs := make([]uuid.UUID, len(nodes))
-	for i, n := range nodes {
-		nodeIDs[i] = n.ID
-	}
-	historyByNode, err := store.GetNodeHistoryForNodes(ctx, nodeIDs, likelyDeadHistoryLimit)
-	if err != nil {
-		return fmt.Errorf("get node history for unconfirmed nodes: %w", err)
-	}
-
-	var active, likelyDead int
-	for _, id := range nodeIDs {
-		if storage.IsLikelyDead(historyByNode[id]) {
-			likelyDead++
-		} else {
-			active++
-		}
-	}
-
-	m.queueBacklog.WithLabelValues("unconfirmed_active").Set(float64(active))
-	m.queueBacklog.WithLabelValues("unconfirmed_likely_dead").Set(float64(likelyDead))
-	return nil
-}
-
 // runMetricsRefreshLoop calls refresh once immediately, then every metricsRefreshInterval,
 // until ctx is cancelled -- started only when -metrics-addr is actually set (see run()), so a
 // process with metrics disabled never issues these extra periodic queries at all.
-func (m *netmapMetrics) runMetricsRefreshLoop(ctx context.Context, store storage.Store) {
+func (m *netmapMetrics) runMetricsRefreshLoop(ctx context.Context, store metricsStore) {
 	m.refresh(ctx, store)
 
 	ticker := time.NewTicker(metricsRefreshInterval)

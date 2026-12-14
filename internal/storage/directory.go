@@ -21,6 +21,10 @@ type DirectoryFilter struct {
 	Offset     int
 }
 
+// Mirror collector.HasOwnerTag. PostgreSQL returns NULL for a missing key
+// and ->> alone would also turn numbers and booleans into matching text.
+const nodeHasOwnerPredicate = `COALESCE(jsonb_typeof(tags->'owner') = 'string' AND tags->>'owner' <> '', false)`
+
 // ListDirectoryPage reads the count and page in one read-only snapshot so
 // concurrent inserts and identity merges cannot change the result between
 // queries. Even a page beyond the end has an accurate total. The ID breaks
@@ -30,9 +34,6 @@ func (s *pgStore) ListDirectoryPage(ctx context.Context, filter DirectoryFilter)
 		return nil, 0, errors.New("storage: invalid directory pagination")
 	}
 
-	// Mirror collector.HasOwnerTag. PostgreSQL returns NULL for a missing key
-	// and ->> alone would also turn numbers and booleans into matching text.
-	const hasOwner = `COALESCE(jsonb_typeof(tags->'owner') = 'string' AND tags->>'owner' <> '', false)`
 	var where string
 	var args []any
 	switch {
@@ -42,12 +43,12 @@ func (s *pgStore) ListDirectoryPage(ctx context.Context, filter DirectoryFilter)
 		if (filter.Attributed != nil && !*filter.Attributed) || !utf8.ValidString(filter.Owner) || strings.IndexByte(filter.Owner, 0) >= 0 {
 			return []Node{}, 0, nil
 		}
-		where = " WHERE " + hasOwner + " AND tags->>'owner' = $1"
+		where = " WHERE " + nodeHasOwnerPredicate + " AND tags->>'owner' = $1"
 		args = append(args, filter.Owner)
 	case filter.Attributed != nil && *filter.Attributed:
-		where = " WHERE " + hasOwner
+		where = " WHERE " + nodeHasOwnerPredicate
 	case filter.Attributed != nil:
-		where = " WHERE NOT " + hasOwner
+		where = " WHERE NOT " + nodeHasOwnerPredicate
 	}
 
 	var total int
