@@ -7,18 +7,85 @@ name: CI
 
 jobs:
   build-test:
+    name: ${{ matrix.check }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: build-test
+            profile: postgres
+            image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+            timezone: America/Los_Angeles
+          - check: build-test-timescale
+            profile: timescale
+            image: timescale/timescaledb:2.22.1-pg16@sha256:de6e2326b4a3f5f6774e2629b60791d3ccf3f58a58e551414e6730e17e43f17e
+            timezone: UTC
+    services:
+      postgres:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_DB: netmap_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d netmap_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test-only@127.0.0.1:5432/netmap_ci?sslmode=disable
+      PROFILE: ${{ matrix.profile }}
+      TZ: ${{ matrix.timezone }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
+      - name: Require the expected database and fresh migration privileges
+        run: |
+          go build -o "$RUNNER_TEMP/checktests" ./scripts/checktests
+          "$RUNNER_TEMP/checktests" "$PROFILE" preflight
       - name: Build
+        if: matrix.profile == 'postgres'
         run: go build ./...
       - name: Vet
+        if: matrix.profile == 'postgres'
         run: go vet ./...
       - name: Format check
+        if: matrix.profile == 'postgres'
         run: |
-          diff <(gofmt -l .) <(printf '')
-      - name: Test
-        run: go test ./...
+          gofmt -l . > "$RUNNER_TEMP/unformatted"
+          diff -u /dev/null "$RUNNER_TEMP/unformatted"
+      - name: Build Linux binaries and verify source revision
+        if: matrix.profile == 'postgres'
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-amd64"
+          go build -buildvcs=true -trimpath -o "$RUNNER_TEMP/linux-amd64/" ./cmd/netmap ./cmd/netmap-p2p-responder
+          for binary in netmap netmap-p2p-responder; do
+            go version -m "$RUNNER_TEMP/linux-amd64/$binary" | tee "$RUNNER_TEMP/$binary.version"
+            grep -F "vcs.revision=$GITHUB_SHA" "$RUNNER_TEMP/$binary.version"
+          done
+      - name: List the complete race test inventory
+        run: |
+          if ! go test -race -count=1 -json -list '^Test' ./... > "$RUNNER_TEMP/inventory.json"; then
+            cat "$RUNNER_TEMP/inventory.json"
+            exit 1
+          fi
+      - name: Verify fresh migrations before the full suite
+        run: |
+          go test -race -count=1 -json -run '^TestMigrate' ./internal/storage |
+            "$RUNNER_TEMP/checktests" "$PROFILE" migrations "$RUNNER_TEMP/inventory.json"
+      - name: Run race tests and reject missing or skipped coverage
+        run: |
+          # The fixtures truncate the same database under a five-second
+          # advisory lock. Serialize packages, preserving concurrency in tests.
+          go test -race -p 1 -count=1 -json ./... |
+            "$RUNNER_TEMP/checktests" "$PROFILE" suite "$RUNNER_TEMP/inventory.json"

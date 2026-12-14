@@ -74,7 +74,7 @@
         <dd>{{.Node.LastSeen}}</dd>
 
         <dt>Identity last updated</dt>
-        <dd>{{if .IdentityUpdatedAt}}{{.IdentityUpdatedAt}}{{else}}—{{end}}</dd>
+        <dd>{{if .IdentityUpdatedAt}}{{.IdentityUpdatedAt.UTC}}{{else}}—{{end}}</dd>
 
         <dt>Last known version</dt>
         <dd>{{if .LastKnownVersion}}{{.LastKnownVersion}}{{else}}—{{end}}</dd>
@@ -100,7 +100,7 @@
             <td>{{.Reachable}}</td>
             <td>{{if .Height}}{{.Height}}{{else}}—{{end}}</td>
             <td>{{if .LatencyMS}}{{.LatencyMS}}{{else}}—{{end}}</td>
-            <td>{{if .PeerIdentityUpdatedAt}}{{.PeerIdentityUpdatedAt}}{{else}}—{{end}}</td>
+            <td>{{if .PeerIdentityUpdatedAt}}{{.PeerIdentityUpdatedAt.UTC}}{{else}}—{{end}}</td>
           </tr>
           {{else}}
           <tr><td colspan="5" class="empty-note">No health checks recorded yet.</td></tr>
