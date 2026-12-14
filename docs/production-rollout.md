@@ -56,15 +56,23 @@ including after restore. A new job may have no execution history yet.
    mappings against the [configuration table](../README.md#configuration).
    Explicit mappings restrict gRPC polling. With no map, direct gRPC attempts
    against P2P addresses remain enabled. A successful probe indicates reachability.
-2. Upgrade all central receivers and writers. Drain older writers before resuming
-   concurrent approvals. Recheck a submission on HTTP 409. A successful wallet
-   approval persists the probed host and port. Existing port-only rows retain
-   their primary host. Operator-configured targets still apply when enabled.
+2. Quiesce all older central writers for this network and verify their
+   in-flight work has drained. This includes report receivers, API and admin
+   handlers, background collectors and other writer jobs. Stopping and joining
+   the entire older central process fleet is the simplest fence. Removing a
+   process from HTTP routing leaves its background collector running. Start
+   the new central instances after this fence and route writes only to them.
+   Recheck a submission on HTTP 409. A successful wallet approval persists the
+   probed host and port. Existing port-only rows retain their primary host.
+   Operator-configured targets still apply when enabled.
 3. Check central errors, process memory, database pool waits and owner poll
    progress. Directory responses keep the existing filters and JSON contract.
    Each page has a coherent count and ordering by address then ID. Separate
-   offsets can observe different snapshots during writes. Honor `Retry-After`
-   on a 503. By default the directory retains pages for 60 seconds with limits
+   offsets can observe different snapshots during writes. A client that reads
+   one offset page from the older version and another from the new version can
+   miss nodes sharing an address. Pin the whole walk to one version, or restart
+   at offset zero and deduplicate IDs after cutover. Honor `Retry-After` on a
+   503. By default the directory retains pages for 60 seconds with limits
    of 256 entries and 8 MiB of keys and response buffers. There are four active
    builds and room for 64 other distinct keys. A nonpositive directory TTL
    disables retention. These limits exclude request and database overhead.
@@ -109,12 +117,21 @@ pinned P2P library may wait up to 180 seconds. The satellite attempts a final
 five-second flush after workers exit. Allow supervisor grace for the whole
 sequence, including callbacks, and verify it against your workload.
 
-## Roll back
+## Recover by rolling forward
 
-Drain and revert satellites first, then revert central services. Avoid running
-old and new approval writers together. Remove `-require-timescale-retention`
-before starting older code. Set `NETMAP_NETWORK_BYTE=202` explicitly for old
-testnet binaries and keep testnet wallet HTTP off. Older binaries use the
-primary host for port-only wallet polling. If an approved host differs, keep
-wallet HTTP off during rollback until endpoints have been reviewed. Preserve
-the database, receipts and migration ledger for the next upgrade.
+After the new receiver has accepted reports or approved aliases, a writable
+binary-only rollback to `main` is unsafe. The older merge can discard approved
+owner and wallet metadata and one of two distinct edge observations while
+leaving both new receipts intact. Replaying the original report then counts
+both events as duplicates without restoring the deleted observation. Older
+wallet writes can also change the approved port while leaving the new host
+unchanged. Keep the older central binary out of the upgraded write path.
+
+If a release problem appears, preserve the database, receipts, migration
+ledger and logs. Fence the affected central write path while preparing a
+corrected forward version. Keep satellites running during a short central
+interruption when their in-memory backlog has headroom, and watch flush age,
+rejections and discarded records. A restart can lose their queued records.
+Reconcile any already misattributed or discarded observations from independent
+evidence before resuming the affected path. Test this recovery procedure on a
+restored copy before deployment.
