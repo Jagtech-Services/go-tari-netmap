@@ -28,6 +28,14 @@ func (s *Store) UpsertConfirmedNodeByPubKey(ctx context.Context, publicKey []byt
 	return storage.Node{}, errNotSupported
 }
 
+func (s *Store) UpsertReportedNode(ctx context.Context, address string, publicKey []byte, observedAt *time.Time) (storage.Node, error) {
+	return storage.Node{}, errNotSupported
+}
+
+func (s *Store) GetReportedNode(ctx context.Context, address string, publicKey []byte) (storage.Node, error) {
+	return storage.Node{}, errNotSupported
+}
+
 func (s *Store) GetNodes(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]storage.Node, error) {
 	return nil, errNotSupported
 }

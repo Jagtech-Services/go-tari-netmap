@@ -1120,7 +1120,12 @@ paths:
         ID namespace. Receipts are retained for 31 days. Future timestamps are
         capped at receipt time. Legacy clients may omit both fields. Their observations
         use receipt time and replay detection requires the exact original body and
-        array position. Upgrade the receiver before the satellites.
+        array position. Optional node timestamps preserve address recency on replay.
+        Optional public keys identify the observed peer even when addresses change
+        hands. A key must already be associated with that address or be confirmed
+        in this request. Ownership conflicts and unmatched keys reject individual
+        records and are counted in a successful response. Transient failures return
+        an error so the sender can retry. Upgrade the receiver before the satellites.
       requestBody:
         required: true
         content:
@@ -1129,7 +1134,7 @@ paths:
               $ref: "#/components/schemas/CollectorReportRequest"
       responses:
         "200":
-          description: Per-category counts of how many batch items were applied.
+          description: Per-category counts of applied, duplicate and rejected records.
           content:
             application/json:
               schema:
@@ -1941,6 +1946,10 @@ components:
       type: object
       required: [address, public_key, discovery_source]
       properties:
+        observed_at:
+          type: string
+          format: date-time
+          description: Original nonzero observation time. Defaults to receipt time.
         address:
           type: string
         public_key:
@@ -1959,6 +1968,10 @@ components:
       type: object
       required: [address]
       properties:
+        observed_at:
+          type: string
+          format: date-time
+          description: Original nonzero observation time. Defaults to receipt time.
         address:
           type: string
 
@@ -1966,6 +1979,9 @@ components:
       type: object
       required: [address, reachable, probe_source]
       properties:
+        public_key:
+          type: string
+          description: Hex-encoded key for this address when known.
         event_id:
           type: string
           format: uuid
@@ -2005,6 +2021,12 @@ components:
       type: object
       required: [from_address, to_address]
       properties:
+        from_public_key:
+          type: string
+          description: Hex-encoded key for this address when known.
+        to_public_key:
+          type: string
+          description: Hex-encoded key for this address when known.
         event_id:
           type: string
           format: uuid
@@ -2043,5 +2065,17 @@ components:
         peer_edges_duplicate:
           type: integer
           description: Replayed edge observations. Omitted when zero.
+        confirmed_nodes_rejected:
+          type: integer
+          description: Rejected due to identity conflicts or unconfirmed references. Omitted when zero.
+        discovered_nodes_rejected:
+          type: integer
+          description: Rejected due to identity conflicts or unconfirmed references. Omitted when zero.
+        health_checks_rejected:
+          type: integer
+          description: Rejected due to identity conflicts or unconfirmed references. Omitted when zero.
+        peer_edges_rejected:
+          type: integer
+          description: Rejected due to identity conflicts or unconfirmed references. Omitted when zero.
         self_identity_tagged:
           type: integer
