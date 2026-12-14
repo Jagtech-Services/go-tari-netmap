@@ -1,5 +1,7 @@
 package api
 
+import "context"
+
 // asyncProbePool runs best-effort, non-blocking submission probes (see
 // probeSubmission in probe.go and probeWalletSubmission in wallet_nodes.go) on a
 // small, FIXED-SIZE worker pool, bounding the number of goroutines -- and the
@@ -32,7 +34,8 @@ package api
 // skipping one under sustained flood is strictly preferable to the unbounded
 // resource growth it replaces.
 type asyncProbePool struct {
-	jobs chan func()
+	ctx  context.Context
+	jobs chan func(context.Context)
 }
 
 // AsyncProbePoolWorkers/AsyncProbePoolBacklog size this pool to match
@@ -54,28 +57,30 @@ var (
 	AsyncProbePoolBacklog = 50
 )
 
-// newAsyncProbePool starts AsyncProbePoolWorkers long-lived worker goroutines
-// (never torn down -- matching ipRateLimiter/invalidSubmissionTracker's own "lives
-// for the process lifetime, one instance per NewRouter call" convention, see
-// ratelimit.go) and returns the pool ready to accept Submit calls. Exactly one
-// instance is created per NewRouter call and shared by both handleCreateNode and
-// handleCreateWalletNodeSubmission -- there is no reason to budget these two
-// similar-risk-profile public write routes' background probes separately, any
-// more than there's a reason for them to use separate rate limiters (see
-// NewRouter's existing shared limiter/lockouts instances). Reads
-// AsyncProbePoolWorkers/AsyncProbePoolBacklog at call time (not fixed at package
-// init) so a test can lower them before calling NewRouter.
-func newAsyncProbePool() *asyncProbePool {
-	p := &asyncProbePool{jobs: make(chan func(), AsyncProbePoolBacklog)}
-	for i := 0; i < AsyncProbePoolWorkers; i++ {
-		go p.worker()
+// A probe outlives its HTTP response. Router shutdown cancels in-flight
+// checks and discards queued best-effort work without waiting 190s per job.
+func newAsyncProbePool(ctx context.Context, workers, backlog int) *asyncProbePool {
+	p := &asyncProbePool{ctx: ctx, jobs: make(chan func(context.Context), backlog)}
+	for range workers {
+		startWorker(ctx, p.worker)
 	}
 	return p
 }
 
 func (p *asyncProbePool) worker() {
-	for fn := range p.jobs {
-		fn()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case fn := <-p.jobs:
+			// Cancellation and a queued job can both be ready.
+			if p.ctx.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(p.ctx, asyncCheckTimeout)
+			fn(ctx)
+			cancel()
+		}
 	}
 }
 
@@ -85,7 +90,10 @@ func (p *asyncProbePool) worker() {
 // asyncProbePool's doc comment for why this is the correct behavior for these
 // best-effort probes rather than blocking the HTTP handler or growing without
 // bound.
-func (p *asyncProbePool) Submit(fn func()) {
+func (p *asyncProbePool) Submit(fn func(context.Context)) {
+	if p.ctx.Err() != nil {
+		return
+	}
 	select {
 	case p.jobs <- fn:
 	default:

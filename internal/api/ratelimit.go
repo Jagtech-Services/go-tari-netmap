@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"sync"
@@ -53,17 +54,14 @@ const (
 // newIPRateLimiter returns a limiter allowing 5 submissions per source IP
 // per hour, burst 5: permissive enough for a legitimate operator
 // submitting a few nodes in one sitting, strict enough to meaningfully
-// slow down automated spam. It starts its own background cleanup
-// goroutine immediately; there is no explicit shutdown since one limiter
-// lives for the lifetime of the process (matching NewRouter being called
-// once at startup).
-func newIPRateLimiter() *ipRateLimiter {
+// slow down automated spam. Cleanup runs until router shutdown.
+func newIPRateLimiter(ctx context.Context) *ipRateLimiter {
 	l := &ipRateLimiter{
 		limiters: make(map[string]*rateLimiterEntry),
 		rate:     rate.Every(time.Hour / 5),
 		burst:    5,
 	}
-	go l.cleanupLoop()
+	startCleanup(ctx, rateLimiterCleanupInterval, l.prune)
 	return l
 }
 
@@ -82,12 +80,19 @@ func (l *ipRateLimiter) Allow(ip string) bool {
 	return entry.limiter.Allow()
 }
 
-func (l *ipRateLimiter) cleanupLoop() {
-	ticker := time.NewTicker(rateLimiterCleanupInterval)
-	defer ticker.Stop()
-	for range ticker.C {
-		l.prune()
-	}
+func startCleanup(ctx context.Context, interval time.Duration, prune func()) {
+	startWorker(ctx, func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				prune()
+			}
+		}
+	})
 }
 
 func (l *ipRateLimiter) prune() {
@@ -134,12 +139,10 @@ const (
 	invalidSubmissionCleanupInterval = 10 * time.Minute
 )
 
-// newInvalidSubmissionTracker returns a tracker with its own background
-// cleanup goroutine, started immediately (see ipRateLimiter's constructor
-// doc comment for why there's no explicit shutdown).
-func newInvalidSubmissionTracker() *invalidSubmissionTracker {
+// newInvalidSubmissionTracker prunes stale entries until router shutdown.
+func newInvalidSubmissionTracker(ctx context.Context) *invalidSubmissionTracker {
 	t := &invalidSubmissionTracker{state: make(map[string]*invalidSubmissionState)}
-	go t.cleanupLoop()
+	startCleanup(ctx, invalidSubmissionCleanupInterval, t.prune)
 	return t
 }
 
@@ -183,14 +186,6 @@ func (t *invalidSubmissionTracker) IsLockedOut(ip string) (bool, time.Duration) 
 		return true, s.lockedUntil.Sub(now)
 	}
 	return false, 0
-}
-
-func (t *invalidSubmissionTracker) cleanupLoop() {
-	ticker := time.NewTicker(invalidSubmissionCleanupInterval)
-	defer ticker.Stop()
-	for range ticker.C {
-		t.prune()
-	}
 }
 
 func (t *invalidSubmissionTracker) prune() {

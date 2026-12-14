@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"log"
 
 	"github.com/google/uuid"
@@ -18,7 +19,7 @@ import (
 // deliberately discarded even if GetInfo returns them; only GetInfo's
 // error-vs-success (and NodeInfo.Reachable, if present) matters here.
 //
-// It uses its own context.Background()-derived timeout rather than the
+// It uses the pool's router-scoped timeout rather than the
 // originating HTTP request's context: that request's context is
 // canceled once the response is written, but this probe is submitted to
 // handleCreateNode's shared, bounded probePool (see asyncpool.go)
@@ -26,22 +27,28 @@ import (
 // returned to the caller -- bounded rather than a bare, unbounded `go
 // probeSubmission(...)` so a flood of submissions can't spawn unbounded
 // probe goroutines/DB connections.
-func probeSubmission(store storage.Store, grpcClient, p2pClient collector.NodeClient, id uuid.UUID, address string) {
-	ctx, cancel := context.WithTimeout(context.Background(), asyncCheckTimeout)
-	defer cancel()
-
+func probeSubmission(ctx context.Context, store storage.Store, grpcClient, p2pClient collector.NodeClient, id uuid.UUID, address string) {
 	reachable := false
 	for _, client := range []collector.NodeClient{grpcClient, p2pClient} {
+		if ctx.Err() != nil {
+			return
+		}
 		if client == nil {
 			continue
 		}
 		info, err := client.GetInfo(ctx, address)
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		if err == nil && info.Reachable {
 			reachable = true
 			break
 		}
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	if err := store.RecordSubmissionProbeResult(ctx, id, reachable); err != nil {
 		log.Printf("api: record submission probe result for %s: %v", id, err)
 	}

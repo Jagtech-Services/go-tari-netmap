@@ -89,37 +89,27 @@ var MaxPendingSubmissions = 100
 // DefaultExtendedMapCacheTTL) -- callers that don't care can pass
 // DefaultExtendedMapCacheTTL.
 //
-// ctx controls the lifetime of the background-refresh goroutines this
-// function starts for the statsCache/extendedMapCache above (one each,
-// via BackgroundCache -- see backgroundcache.go): when ctx is done,
-// those goroutines stop refreshing (callers in flight keep serving the
-// last-known-good value). Callers that have a genuine process-lifetime
-// context already (e.g. cmd/netmap/main.go's
-// signal.NotifyContext-derived ctx, canceled on SIGINT/SIGTERM) should
-// pass it through here rather than context.Background(), so these
-// goroutines are torn down alongside the rest of the process on
-// shutdown instead of leaking past it; tests that don't care about
-// shutdown timing can pass context.Background() (NewRouter itself is
-// only ever called once per process/test server, so that's a
-// deliberate, bounded "lives for this process/test's lifetime" leak,
-// matching this package's existing ipRateLimiter/
-// invalidSubmissionTracker cleanup-goroutine convention in
-// ratelimit.go).
+// ctx controls the lifetime of cache refreshes, asynchronous probes and
+// limiter cleanup. Use WithBackgroundWorkers to join them before closing
+// storage after the last HTTP request finishes.
 func NewRouter(ctx context.Context, store storage.Store, grpcClient, p2pClient, walletHTTPClient collector.NodeClient, walletHTTPEnabled bool, adminCreds adminauth.Credentials, collectors map[string]CollectorConfig, statsCacheTTL, directoryCacheTTL, extendedMapCacheTTL time.Duration) http.Handler {
 	mux := http.NewServeMux()
 
 	// Created once and shared across every POST /nodes call (NewRouter
 	// itself is only called once, at process startup) — see
 	// internal/api/ratelimit.go for both types' reasoning.
-	limiter := newIPRateLimiter()
-	lockouts := newInvalidSubmissionTracker()
+	limiter := newIPRateLimiter(ctx)
+	lockouts := newInvalidSubmissionTracker(ctx)
 
 	// Shared, bounded worker pool for the best-effort, non-blocking submission
 	// probes kicked off by handleCreateNode and handleCreateWalletNodeSubmission
 	// below (see asyncpool.go's doc comment for the full rationale and the
 	// prod incident this fixes) -- one instance per NewRouter call, matching
 	// limiter/lockouts' own process-lifetime convention.
-	probePool := newAsyncProbePool()
+	probePool := newAsyncProbePool(ctx, AsyncProbePoolWorkers, AsyncProbePoolBacklog)
+	// Reserve a worker and a separate queue for post-approval checks so
+	// public submissions cannot crowd out the first poll of a new node.
+	approvalPool := newAsyncProbePool(ctx, 1, AsyncProbePoolBacklog)
 
 	// pollWalletHTTPClient is what gets passed into collector.PollOnce at the two
 	// OLD-flow call sites below (handleApproveSubmission's async post-approval poll,
@@ -251,7 +241,7 @@ func NewRouter(ctx context.Context, store storage.Store, grpcClient, p2pClient, 
 	// than introducing a second protected prefix for one route.
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /admin/submissions", handleListSubmissions(store))
-	adminMux.HandleFunc("POST /admin/submissions/{id}/approve", handleApproveSubmission(store, grpcClient, p2pClient, pollWalletHTTPClient))
+	adminMux.HandleFunc("POST /admin/submissions/{id}/approve", handleApproveSubmission(store, grpcClient, p2pClient, pollWalletHTTPClient, approvalPool))
 	adminMux.HandleFunc("POST /admin/submissions/{id}/reject", handleRejectSubmission(store))
 	adminMux.HandleFunc("POST /admin/nodes/poll-now", handlePollNow(store, grpcClient, p2pClient, pollWalletHTTPClient))
 	// /admin/wallet-submissions/* — the wallet-node registration review queue — is added
@@ -512,11 +502,11 @@ func handleCreateNode(store storage.Store, grpcClient, p2pClient collector.NodeC
 		// reviewer's benefit — submitted to the shared, bounded probePool
 		// (see asyncpool.go) rather than a bare `go`, so a flood of
 		// submissions can never spawn unbounded probe goroutines/DB
-		// connections. Uses its own context.Background()-derived timeout
+		// connections. Uses its own router-scoped timeout
 		// (see probeSubmission's doc comment) since r.Context() is canceled
 		// once this handler returns.
-		probePool.Submit(func() {
-			probeSubmission(store, grpcClient, p2pClient, submission.ID, address)
+		probePool.Submit(func(ctx context.Context) {
+			probeSubmission(ctx, store, grpcClient, p2pClient, submission.ID, address)
 		})
 
 		writeJSON(w, http.StatusAccepted, submission)
@@ -647,7 +637,7 @@ type approveSubmissionResponse struct {
 	Submission storage.PendingSubmission `json:"submission"`
 }
 
-func handleApproveSubmission(store storage.Store, grpcClient, p2pClient, walletHTTPClient collector.NodeClient) http.HandlerFunc {
+func handleApproveSubmission(store storage.Store, grpcClient, p2pClient, walletHTTPClient collector.NodeClient, approvalPool *asyncProbePool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := uuid.Parse(r.PathValue("id"))
 		if err != nil {
@@ -676,14 +666,11 @@ func handleApproveSubmission(store storage.Store, grpcClient, p2pClient, walletH
 			return
 		}
 
-		// Kick off an async health check, same pattern (and reasoning)
-		// as the old handleCreateNode used to, just deferred to
-		// approval time now.
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), asyncCheckTimeout)
-			defer cancel()
+		// The regular collector will pick up the approved node even if
+		// the immediate best-effort poll is skipped during shutdown.
+		approvalPool.Submit(func(ctx context.Context) {
 			_ = collector.PollOnce(ctx, grpcClient, p2pClient, walletHTTPClient, store, node)
-		}()
+		})
 
 		writeJSON(w, http.StatusOK, approveSubmissionResponse{Node: node, Submission: submission})
 	}
