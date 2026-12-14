@@ -553,7 +553,11 @@ func getNodeByID(ctx context.Context, q rowQuerier, id uuid.UUID) (Node, error) 
 func ensureNodeAddress(ctx context.Context, tx pgx.Tx, nodeID uuid.UUID, address string, observedAt *time.Time) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO node_addresses (node_id, address, first_seen, last_seen)
-		VALUES ($1, $2, LEAST($3::timestamptz, statement_timestamp()), LEAST($3::timestamptz, statement_timestamp()))
+		VALUES ($1, COALESCE((
+		    SELECT address FROM node_addresses
+		    WHERE node_id=$1 AND lower(address)=lower($2)
+		    ORDER BY last_seen DESC, id LIMIT 1
+		), $2), LEAST($3::timestamptz, statement_timestamp()), LEAST($3::timestamptz, statement_timestamp()))
 		ON CONFLICT (node_id, address) DO UPDATE SET last_seen = GREATEST(node_addresses.last_seen, EXCLUDED.last_seen)
 	`, nodeID, address, observedAt)
 	if err != nil {
@@ -1665,7 +1669,7 @@ func isAddressPubliclyOptedIn(ctx context.Context, q rowQuerier, address string)
 		SELECT EXISTS(
 			SELECT 1 FROM node_addresses na
 			JOIN nodes n ON n.id = na.node_id
-			WHERE na.address = $1
+			WHERE lower(na.address) = lower($1)
 			  AND n.discovery_source IN ('registry_submitted', 'both')
 		)
 	`, address).Scan(&optedIn)

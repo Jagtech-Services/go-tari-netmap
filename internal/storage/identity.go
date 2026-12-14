@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,7 +42,7 @@ func (s *pgStore) identityTx(ctx context.Context, address string, key []byte, ap
 		var result Node
 		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 			if address != "" {
-				if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "netmap:address:"+strings.ToLower(address)); err != nil {
+				if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('netmap:address:' || lower($1::text),0))`, address); err != nil {
 					return fmt.Errorf("storage: lock address: %w", err)
 				}
 			}
@@ -80,14 +78,10 @@ func addressAssociation(ctx context.Context, tx pgx.Tx, address string) (uuid.UU
 	var seen time.Time
 	err := tx.QueryRow(ctx, `
         SELECT n.id,a.last_seen FROM node_addresses a JOIN nodes n ON n.id=a.node_id
-        WHERE a.address IN ($1,$2)
-        ORDER BY (n.public_key IS NULL) DESC,a.last_seen DESC,n.id LIMIT 1`, address, strings.ToLower(address)).Scan(&id, &seen)
+        WHERE lower(a.address)=lower($1)
+        ORDER BY (n.public_key IS NULL) DESC,a.last_seen DESC,n.id LIMIT 1`, address).Scan(&id, &seen)
 	if errors.Is(err, pgx.ErrNoRows) {
-		predicate := "lower(address)=lower($1)"
-		if _, err := netip.ParseAddrPort(address); err == nil {
-			predicate = "address=$1"
-		}
-		err = tx.QueryRow(ctx, `SELECT id,last_seen FROM nodes WHERE `+predicate+`
+		err = tx.QueryRow(ctx, `SELECT id,last_seen FROM nodes WHERE lower(address)=lower($1)
             ORDER BY (public_key IS NULL) DESC,last_seen DESC,id LIMIT 1`, address).Scan(&id, &seen)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
