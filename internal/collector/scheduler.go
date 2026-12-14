@@ -439,9 +439,9 @@ func (c *Collector) pollQueue(ctx context.Context, target dialTarget, jobs []*po
 			var err error
 			switch target.source {
 			case storage.ProbeSourceGRPC:
-				err = pollTransportOnce(ctx, c.GRPCClient, store, n, target.source, c.OnPollResult)
+				err = pollTransportOnce(ctx, c.GRPCClient, store, &n, n.Address, target.source, c.OnPollResult)
 			case storage.ProbeSourceP2P:
-				err = pollTransportOnce(ctx, c.P2PClient, store, n, target.source, c.OnPollResult)
+				err = pollTransportOnce(ctx, c.P2PClient, store, &n, n.Address, target.source, c.OnPollResult)
 			case storage.ProbeSourceWalletHTTP:
 				err = pollWalletHTTPTransportOnce(ctx, c.WalletHTTPClient, store, n, c.OnPollResult)
 			}
